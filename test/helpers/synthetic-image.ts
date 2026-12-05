@@ -58,7 +58,16 @@ export function makeFile(
   name: string,
   type: string,
 ): File {
-  return new File([bytes], name, { type })
+  /*
+   * Copied into a buffer that is known to be a plain ArrayBuffer. A `Uint8Array`
+   * is typed over `ArrayBufferLike`, which also covers SharedArrayBuffer, and
+   * `Blob` will not accept that even though every browser here would be fine.
+   */
+  const copy = new Uint8Array(bytes.byteLength)
+
+  copy.set(bytes)
+
+  return new File([copy.buffer], name, { type })
 }
 
 /** Bytes that are deliberately not a decodable image in any format. */

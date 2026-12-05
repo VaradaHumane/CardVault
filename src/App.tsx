@@ -11,54 +11,24 @@ import { ScanScreen } from './screens/ScanScreen'
 import { SettingsScreen } from './screens/SettingsScreen'
 import type { Contact, ContactFields } from './types/contact'
 import { contactDisplayName } from './types/contact'
+import './App.css'
 
-/** Human-readable tab names, used for the live-region announcements. */
 const TAB_NAMES: Record<TabId, string> = {
   contacts: 'Contacts',
   scan: 'Scan',
   settings: 'Settings',
 }
-import './App.css'
 
 function App() {
   const [activeTab, setActiveTab] = useState<TabId>('contacts')
-
-  /** Contacts live in IndexedDB and are loaded once on startup. */
   const vault = useContacts()
-
-  /**
-   * Registers the service worker and holds back any waiting update until it is
-   * asked for, so a background download cannot swap the app mid-scan.
-   */
   const pwa = usePwaUpdate()
-
-  /** Which contact the details screen is showing, if any. */
   const [openContactId, setOpenContactId] = useState<string | null>(null)
-
-  /**
-   * The Export Centre is a sub-screen of Settings rather than a fourth tab, so
-   * the three-tab layout is left exactly as it was.
-   */
   const [showExport, setShowExport] = useState(false)
-
-  /** Set once a contact is deleted, so the list can confirm it. */
   const [deletedName, setDeletedName] = useState<string | null>(null)
-
-  /**
-   * The last thing that happened, for the polite live region below.
-   *
-   * Two outcomes are otherwise completely silent to a screen reader: switching
-   * tabs (`aria-current` changing on a focused button is not announced) and
-   * deleting a contact (the button that was activated is unmounted, and the app
-   * returns to the list with no message at all).
-   */
+  const [manualRequestId, setManualRequestId] = useState(0)
   const [announcement, setAnnouncement] = useState('')
 
-  /**
-   * Screen-reader announcements are only read when the text actually changes,
-   * so repeating the same message twice would be silent. A zero-width space is
-   * appended to force a change without being spoken.
-   */
   const announce = useCallback((message: string) => {
     setAnnouncement((previous) => (previous === message ? `${message}\u200b` : message))
   }, [])
@@ -69,24 +39,13 @@ function App() {
     (tab: TabId) => {
       setActiveTab(tab)
 
-      // Leaving the contacts tab closes the detail view, so coming back to
-      // Contacts always lands on the list.
       if (tab !== 'contacts') setOpenContactId(null)
-
-      // Moving between tabs also leaves the Export Centre.
       setShowExport(false)
-
       announce(`${TAB_NAMES[tab]} screen`)
     },
     [announce],
   )
 
-  /**
-   * Moves focus to the main region after a delete.
-   *
-   * Deleting returns to the contact list with no element focused, so the next
-   * Tab press would restart from the top of the document.
-   */
   const mainRef = useRef<HTMLElement>(null)
 
   useEffect(() => {
@@ -94,8 +53,8 @@ function App() {
   }, [deletedName])
 
   const handleSaveContact = useCallback(
-    async (contact: Contact) => {
-      const result = await vault.addContact(contact)
+    async (contact: Contact, photo: Blob | null) => {
+      const result = await vault.addContact(contact, photo)
 
       return result.ok ? null : result.error
     },
@@ -103,45 +62,73 @@ function App() {
   )
 
   const handleUpdateContact = useCallback(
-    async (fields: ContactFields) => {
+    async (
+      fields: ContactFields,
+      meta?: { favorite?: boolean; tags?: string[] },
+    ) => {
       if (openContactId === null) return 'This contact is no longer open.'
 
       const existing = vault.getContact(openContactId)
 
       if (existing === null) return 'This contact no longer exists.'
 
-      const result = await vault.updateContact({ ...existing, fields })
+      const result = await vault.updateContact({
+        ...existing,
+        fields,
+        favorite: meta?.favorite ?? existing.favorite,
+        tags: meta?.tags ?? existing.tags,
+      })
 
       return result.ok ? null : result.error
     },
     [openContactId, vault],
   )
 
+  const handleUpdateExistingFromScan = useCallback(
+    async (
+      existingId: string,
+      fields: ContactFields,
+      meta: { favorite: boolean; tags: string[] },
+    ) => {
+      const existing = vault.getContact(existingId)
+      if (existing === null) return 'That contact no longer exists.'
+
+      const mergedTags = [...new Set([...(existing.tags ?? []), ...meta.tags])]
+      const result = await vault.updateContact({
+        ...existing,
+        fields,
+        favorite: meta.favorite || existing.favorite,
+        tags: mergedTags,
+      })
+
+      return result.ok ? null : result.error
+    },
+    [vault],
+  )
+
+  const deleteContactById = useCallback(
+    async (id: string) => {
+      const existing = vault.getContact(id)
+      const result = await vault.deleteContact(id)
+
+      if (!result.ok) return result.error
+
+      const removedName = existing === null ? '' : contactDisplayName(existing.fields)
+
+      setOpenContactId((current) => (current === id ? null : current))
+      setDeletedName(removedName === '' ? 'Unnamed contact' : removedName)
+
+      return null
+    },
+    [vault],
+  )
+
   const handleDeleteContact = useCallback(async () => {
     if (openContactId === null) return 'This contact is no longer open.'
 
-    const result = await vault.deleteContact(openContactId)
+    return deleteContactById(openContactId)
+  }, [deleteContactById, openContactId])
 
-    if (result.ok) {
-      // Read the name before the id is cleared, so the list can confirm which
-      // contact went rather than just that something did.
-      const removedName = openContact === null ? '' : contactDisplayName(openContact.fields)
-
-      setOpenContactId(null)
-      setDeletedName(removedName === '' ? 'Unnamed contact' : removedName)
-      return null
-    }
-
-    return result.error
-  }, [openContact, openContactId, vault])
-
-  /**
-   * Resolves the records an export should contain.
-   *
-   * `null` means the whole vault, which is already in memory from the startup
-   * load. A selection is re-read through the storage service so the workbook
-   * reflects what is stored right now.
-   */
   const handleFetchForExport = useCallback(
     async (ids: string[] | null) =>
       ids === null ? vault.contacts : vault.getSelectedContacts(ids),
@@ -163,18 +150,11 @@ function App() {
           onDismissOfflineReady={pwa.dismissOfflineReady}
         />
 
-        {/*
-          One polite live region for the whole app. It is always in the DOM and
-          only its text changes, which is the reliable pattern: a live region
-          that is inserted together with its content is announced less
-          consistently across screen readers.
-        */}
         <p aria-live="polite" role="status" className="visually-hidden">
           {announcement}
         </p>
 
         <main className="app__main" id="main-content" ref={mainRef} tabIndex={-1}>
-          {/* Screens stay mounted so an in-progress scan survives tab changes. */}
           <div className="app__panel" hidden={activeTab !== 'contacts'}>
             {openContact !== null ? (
               <ContactDetailScreen
@@ -183,7 +163,14 @@ function App() {
                 contact={openContact}
                 onBack={() => setOpenContactId(null)}
                 onSave={handleUpdateContact}
+                onToggleFavorite={() => void vault.toggleFavorite(openContact.id)}
                 onDelete={handleDeleteContact}
+                onLoadPhoto={vault.getContactImage}
+                onSetPhoto={async (id, blob) => {
+                  const result = await vault.setContactImage(id, blob)
+
+                  return result.ok ? null : result.error
+                }}
               />
             ) : (
               <Dashboard
@@ -194,9 +181,16 @@ function App() {
                 status={vault.status}
                 error={vault.error}
                 storageAvailable={vault.storageAvailable}
+                photoContactIds={vault.photoContactIds}
                 onRetry={() => void vault.reload()}
                 onOpenContact={setOpenContactId}
                 onStartScan={() => handleSelectTab('scan')}
+                onAddManual={() => {
+                  setManualRequestId((n) => n + 1)
+                  handleSelectTab('scan')
+                }}
+                onToggleFavorite={(id) => void vault.toggleFavorite(id)}
+                onDeleteContact={deleteContactById}
               />
             )}
           </div>
@@ -204,7 +198,14 @@ function App() {
           <div className="app__panel" hidden={activeTab !== 'scan'}>
             <ScanScreen
               active={activeTab === 'scan'}
+              existingContacts={vault.contacts}
+              manualRequestId={manualRequestId}
               onSaveContact={handleSaveContact}
+              onUpdateExistingContact={handleUpdateExistingFromScan}
+              onOpenContact={(id) => {
+                setOpenContactId(id)
+                setActiveTab('contacts')
+              }}
               onViewContacts={() => handleSelectTab('contacts')}
             />
           </div>
@@ -221,10 +222,12 @@ function App() {
             ) : (
               <SettingsScreen
                 active={activeTab === 'settings'}
+                contacts={vault.contacts}
                 contactCount={vault.count}
                 storedCount={vault.storedCount}
                 storageAvailable={vault.storageAvailable}
                 onOpenExport={() => setShowExport(true)}
+                onImportContacts={vault.importContacts}
               />
             )}
           </div>

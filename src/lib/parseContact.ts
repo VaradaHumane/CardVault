@@ -5,14 +5,11 @@ import { asText, truncateToCodePoints } from './text'
 /**
  * Deterministic OCR text parser.
  *
- * Given the same OCR text it always produces the same fields. It never guesses:
- * a field is only filled when a rule matches with reasonable confidence, and
- * anything it cannot place confidently is left blank or passed to `notes` so the
- * user can correct it on the review screen.
- *
- * Extraction order matters. Labelled lines are consumed first, then structured
- * values (email / link / phone) are lifted out of the remaining text, then
- * name, company, role and location are resolved from what is left.
+ * Designed to handle Indian, Western, bilingual/Unicode, and modern designer
+ * business cards without guessing wildly. Labelled lines and inline delimiter
+ * segments are extracted first, then structured identifiers (email, LinkedIn,
+ * URLs, phone numbers with Indian & global formats), then name, company, role,
+ * multi-line address, city, state, country, and remaining notes (e.g. GSTIN).
  */
 
 export interface ParsedContact {
@@ -28,7 +25,7 @@ const LINKEDIN_PATTERN =
   /(?:https?:\/\/)?(?:[\w-]+\.)?linkedin\.com\/(?:in|pub|company|profile)\/[A-Za-z0-9_%.-]+/i
 
 const BARE_DOMAIN_PATTERN =
-  '(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\\.)+(?:com|net|org|io|co|dev|ai|biz|info|me|uk|de|fr|au|ca|jp|sg|za|us|in|nl|se|no|es|it)'
+  '(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\\.)+(?:co\\.in|org\\.in|net\\.in|ac\\.in|gov\\.in|co\\.uk|org\\.uk|com\\.au|com\\.sg|co\\.nz|co\\.za|co\\.jp|com|net|org|io|co|dev|ai|app|tech|cloud|studio|design|agency|digital|consulting|solutions|services|media|biz|info|me|xyz|pro|law|health|care|edu|gov|uk|de|fr|au|ca|jp|sg|za|us|in|nl|se|no|es|it|ae|ch|hk|nz|pk|bd|lk|my|id|th|vn|ph|br|mx|il|tr|pl|pt|be|at|dk|fi|ie)'
 
 const URL_PATTERN = new RegExp(
   `(?:https?:\\/\\/|www\\.)[^\\s]+|${BARE_DOMAIN_PATTERN}(?:[/?#][^\\s]*)?`,
@@ -36,30 +33,45 @@ const URL_PATTERN = new RegExp(
 )
 
 /**
- * Phone candidates must contain at least two digit groups, which keeps bare
- * postcodes and version numbers out of the running.
+ * Matches grouped numbers ("+91 98765 43210", "(022) 2654-3210", "+1 415 555 0199")
+ * as well as unspaced 10-13 digit Indian/international mobile numbers ("+919876543210",
+ * "9876543210", "09876543210").
  */
 const PHONE_PATTERN =
-  /(?:\+\d{1,3}[\s.-]?)?(?:\(\d{1,4}\)[\s.-]?)?\d{2,5}(?:[\s.-]\d{2,5}){1,5}(?:\s?(?:ext|extn|x)\.?\s?\d{1,6})?/g
+  /(?:\+\d{1,3}[\s.-]?)?(?:\(\d{2,5}\)[\s.-]?)?(?:\d{1,5}(?:[\s.-]\d{2,5}){1,5}|\d{10,13})(?:\s?(?:ext|extn|x)\.?\s?\d{1,6})?/g
 
 const DATE_LIKE_PATTERN = /^\d{4}[-/.]\d{1,2}[-/.]\d{1,2}$/
+
+/** Non-phone business IDs common on Indian & international cards (GSTIN, CIN, PAN, FSSAI). */
+const NON_PHONE_ID_PREFIX =
+  /\b(?:gst|gstin|cin|pan|fssai|udyam|tin|tan|iso|vat|ifsc|pin|pincode|zip)\s*[:-]?\s*$/i
+const GSTIN_PATTERN = /\b\d{2}[A-Z]{5}\d{4}[A-Z][1-9A-Z]Z[0-9A-Z]\b/i
+const CIN_PATTERN = /\b[LU]\d{5}[A-Z]{2}\d{4}[A-Z]{3}\d{6}\b/i
 
 /** Longest run of leftover card text kept as notes. */
 const MAX_NOTES_LENGTH = 600
 
-const LABEL_LINE_PATTERN = /^([A-Za-z][A-Za-z\s&/.-]{0,24}?)\s*:\s*(.+)$/
+const LABEL_LINE_PATTERN =
+  /^([\p{L}][\p{L}\s&/.-]{0,24}?)\s*:\s*(.+)$/u
 
-const SPACED_LABEL_PATTERN = /^([A-Za-z][A-Za-z\s&/.-]{0,24}?)\s{1,4}(\S.*)$/
+const SPACED_LABEL_PATTERN =
+  /^([\p{L}][\p{L}\s&/.-]{0,24}?)\s{1,4}(\S.*)$/u
 
-const SHORT_PHONE_LABEL_PATTERN = /^([MTODFWmtodfw])\s*[:.]\s*(.+)$/
+const SHORT_PHONE_LABEL_PATTERN =
+  /^(mob|mobile|cell|ph|phone|tel|wa|whatsapp|off|office|res|dir|direct|fax|[mtodfpcw])\s*[:.-]\s*(.+)$/i
 
 const FIELD_LABELS: Record<string, ContactTextField> = {
   name: 'fullName',
   fullname: 'fullName',
   contactname: 'fullName',
+  nom: 'fullName',
+  nombre: 'fullName',
+  nome: 'fullName',
   firstname: 'firstName',
   'first name': 'firstName',
   givenname: 'firstName',
+  prénom: 'firstName',
+  prenom: 'firstName',
   lastname: 'lastName',
   'last name': 'lastName',
   surname: 'lastName',
@@ -68,220 +80,156 @@ const FIELD_LABELS: Record<string, ContactTextField> = {
   organization: 'company',
   employer: 'company',
   firm: 'company',
+  firma: 'company',
+  société: 'company',
+  societe: 'company',
+  entreprise: 'company',
+  empresa: 'company',
   title: 'designation',
   designation: 'designation',
   role: 'designation',
   position: 'designation',
   jobtitle: 'designation',
+  fonction: 'designation',
+  poste: 'designation',
+  cargo: 'designation',
   department: 'department',
   dept: 'department',
   division: 'department',
   team: 'department',
+  abteilung: 'department',
   phone: 'phone',
+  ph: 'phone',
   tel: 'phone',
   telephone: 'phone',
+  téléphone: 'phone',
+  tél: 'phone',
+  telefon: 'phone',
+  teléfono: 'phone',
+  telefono: 'phone',
+  telefone: 'phone',
   mobile: 'phone',
+  mob: 'phone',
+  cell: 'phone',
   cellphone: 'phone',
-  'altphone': 'alternatePhone',
+  portable: 'phone',
+  móvil: 'phone',
+  movil: 'phone',
+  mobil: 'phone',
+  handy: 'phone',
+  whatsapp: 'phone',
+  wa: 'phone',
+  altphone: 'alternatePhone',
   'alt phone': 'alternatePhone',
   alternatephone: 'alternatePhone',
   'alternate phone': 'alternatePhone',
   office: 'alternatePhone',
+  off: 'alternatePhone',
+  res: 'alternatePhone',
+  residence: 'alternatePhone',
+  landline: 'alternatePhone',
   fax: 'alternatePhone',
   direct: 'alternatePhone',
   email: 'email',
   'e-mail': 'email',
   emailaddress: 'email',
   mail: 'email',
+  courriel: 'email',
+  correo: 'email',
   website: 'website',
   web: 'website',
   url: 'website',
   site: 'website',
   homepage: 'website',
+  webseite: 'website',
   linkedin: 'linkedin',
   address: 'address',
   addr: 'address',
   street: 'address',
+  adresse: 'address',
+  dirección: 'address',
+  direccion: 'address',
+  endereço: 'address',
+  endereco: 'address',
+  straße: 'address',
+  strasse: 'address',
   city: 'city',
   town: 'city',
+  ville: 'city',
+  ciudad: 'city',
+  cidade: 'city',
+  stadt: 'city',
   state: 'state',
   province: 'state',
   region: 'state',
   country: 'country',
+  pays: 'country',
+  país: 'country',
+  pais: 'country',
+  land: 'country',
   notes: 'notes',
   note: 'notes',
 }
 
-const SHORT_PHONE_LABELS: Record<string, ContactTextField> = {
-  m: 'phone',
-  t: 'phone',
-  w: 'phone',
-  o: 'alternatePhone',
-  f: 'alternatePhone',
-  d: 'alternatePhone',
-}
+const PRIMARY_PHONE_SHORT_LABELS = new Set([
+  'm', 'mob', 'mobile', 'c', 'cell', 'p', 'ph', 'phone', 't', 'tel', 'w', 'wa', 'whatsapp',
+])
+
+const ALTERNATE_PHONE_SHORT_LABELS = new Set([
+  'o', 'off', 'office', 'f', 'fax', 'd', 'dir', 'direct', 'res',
+])
 
 const HONORIFICS = new Set([
-  'mr',
-  'mrs',
-  'ms',
-  'miss',
-  'mx',
-  'dr',
-  'prof',
-  'sir',
-  'madam',
+  'mr', 'mrs', 'ms', 'miss', 'mx', 'dr', 'prof', 'sir', 'madam',
+  'shri', 'smt', 'kumari', 'adv', 'er', 'ar', 'ca', 'cs',
+])
+
+const CREDENTIAL_TOKENS = new Set([
+  'phd', 'mba', 'md', 'cpa', 'pmp', 'esq', 'cfa', 'llb', 'llm',
+  'be', 'btech', 'mtech', 'mbbs', 'bds', 'ca', 'cs', 'fcma', 'fcs',
 ])
 
 const COMPANY_TOKENS = new Set([
-  'inc',
-  'llc',
-  'llp',
-  'ltd',
-  'limited',
-  'corp',
-  'corporation',
-  'co',
-  'company',
-  'gmbh',
-  'pvt',
-  'plc',
-  'pte',
-  'srl',
-  'oy',
-  'ab',
-  'as',
-  'kk',
-  'holdings',
-  'group',
-  'technologies',
-  'technology',
-  'tech',
-  'solutions',
-  'systems',
-  'services',
-  'enterprises',
-  'industries',
-  'labs',
-  'laboratories',
-  'studio',
-  'studios',
-  'agency',
-  'associates',
-  'consulting',
-  'consultants',
-  'consultancy',
-  'partners',
-  'capital',
-  'ventures',
-  'media',
-  'digital',
-  'networks',
-  'software',
-  'international',
-  'global',
-  'bank',
-  'university',
-  'institute',
-  'hospital',
-  'clinic',
-  'foundation',
-  'trust',
-  'resorts',
-  'hotels',
-  'logistics',
+  'inc', 'llc', 'llp', 'ltd', 'limited', 'corp', 'corporation', 'co', 'company',
+  'gmbh', 'pvt', 'private', 'plc', 'pte', 'srl', 'oy', 'ab', 'as', 'kk',
+  'holdings', 'group', 'technologies', 'technology', 'tech', 'solutions',
+  'systems', 'services', 'enterprise', 'enterprises', 'industries', 'labs',
+  'laboratories', 'studio', 'studios', 'agency', 'agencies', 'associates',
+  'consulting', 'consultants', 'consultancy', 'partners', 'capital', 'ventures',
+  'media', 'digital', 'networks', 'software', 'international', 'global',
+  'bank', 'university', 'institute', 'hospital', 'clinic', 'foundation',
+  'trust', 'resorts', 'hotels', 'logistics',
+  // Common Indian business words
+  'traders', 'trading', 'exports', 'imports', 'jewellers', 'jewelers',
+  'builders', 'developers', 'infra', 'infrastructure', 'pharma', 'pharmaceuticals',
+  'textiles', 'constructions', 'chemicals', 'motors', 'automobiles',
+  'electronics', 'optics', 'hospitality', 'foods', 'garments', 'fabrics',
+  'handicrafts', 'steels', 'alloys', 'plastics', 'machinery', 'hardware',
+  'emporium', 'printers', 'packaging', 'co-op',
 ])
 
 const DESIGNATION_TOKENS = new Set([
-  'ceo',
-  'cto',
-  'cfo',
-  'coo',
-  'cio',
-  'cmo',
-  'ciso',
-  'president',
-  'vice',
-  'chairman',
-  'chairwoman',
-  'founder',
-  'cofounder',
-  'owner',
-  'principal',
-  'partner',
-  'director',
-  'manager',
-  'head',
-  'chief',
-  'officer',
-  'executive',
-  'lead',
-  'engineer',
-  'developer',
-  'designer',
-  'architect',
-  'consultant',
-  'analyst',
-  'specialist',
-  'coordinator',
-  'administrator',
-  'supervisor',
-  'advisor',
-  'associate',
-  'scientist',
-  'researcher',
-  'professor',
-  'senior',
-  'junior',
-  'trainee',
-  'intern',
-  'md',
-  'gm',
-  'pm',
+  'ceo', 'cto', 'cfo', 'coo', 'cio', 'cmo', 'ciso', 'cmd',
+  'president', 'vice', 'vp', 'svp', 'evp', 'avp',
+  'chairman', 'chairwoman', 'founder', 'cofounder', 'owner', 'proprietor',
+  'principal', 'partner', 'director', 'manager', 'head', 'chief', 'officer',
+  'executive', 'lead', 'engineer', 'developer', 'designer', 'architect',
+  'consultant', 'analyst', 'specialist', 'coordinator', 'administrator',
+  'supervisor', 'advisor', 'associate', 'scientist', 'researcher', 'professor',
+  'senior', 'junior', 'trainee', 'intern', 'md', 'gm', 'pm',
+  'advocate', 'chartered', 'accountant', 'zonal', 'regional', 'branch',
+  'managing', 'general', 'assistant', 'deputy', 'broker', 'dealer',
+  'distributor', 'stockist', 'franchisee',
 ])
 
 const DEPARTMENT_TOKENS = new Set([
-  'sales',
-  'marketing',
-  'engineering',
-  'finance',
-  'accounts',
-  'accounting',
-  'hr',
-  'human',
-  'resources',
-  'operations',
-  'it',
-  'legal',
-  'compliance',
-  'design',
-  'product',
-  'customer',
-  'success',
-  'business',
-  'development',
-  'procurement',
-  'supply',
-  'chain',
-  'quality',
-  'assurance',
-  'research',
-  'training',
-  'administration',
-  'relations',
-  'communications',
-  'tax',
-  'audit',
-  'risk',
-  'security',
-  'and',
-  'of',
-  'the',
-  'department',
-  'dept',
-  'division',
-  'team',
-  'group',
+  'sales', 'marketing', 'engineering', 'finance', 'accounts', 'accounting',
+  'hr', 'human', 'resources', 'operations', 'it', 'legal', 'compliance',
+  'design', 'product', 'customer', 'success', 'business', 'development',
+  'procurement', 'supply', 'chain', 'quality', 'assurance', 'research',
+  'training', 'administration', 'relations', 'communications', 'tax', 'audit',
+  'risk', 'security', 'and', 'of', 'the', 'department', 'dept', 'division',
+  'team', 'group',
 ])
 
 const COUNTRY_NAMES = [
@@ -297,102 +245,21 @@ const COUNTRY_NAMES = [
   'costa rica',
   'south korea',
   'hong kong',
-  'india',
-  'usa',
-  'canada',
-  'australia',
-  'ireland',
-  'england',
-  'scotland',
-  'wales',
-  'france',
-  'germany',
-  'italy',
-  'spain',
-  'portugal',
-  'belgium',
-  'switzerland',
-  'austria',
-  'sweden',
-  'norway',
-  'denmark',
-  'finland',
-  'poland',
-  'greece',
-  'turkey',
-  'russia',
-  'ukraine',
-  'israel',
-  'egypt',
-  'morocco',
-  'nigeria',
-  'kenya',
-  'ghana',
-  'brazil',
-  'mexico',
-  'argentina',
-  'chile',
-  'colombia',
-  'peru',
-  'singapore',
-  'malaysia',
-  'indonesia',
-  'thailand',
-  'vietnam',
-  'philippines',
-  'china',
-  'japan',
-  'taiwan',
-  'pakistan',
-  'bangladesh',
-  'nepal',
-  'qatar',
-  'kuwait',
-  'oman',
-  'bahrain',
-  'jordan',
-  'lebanon',
-  'iran',
-  'iraq',
+  'india', 'usa', 'canada', 'australia', 'ireland', 'england', 'scotland',
+  'wales', 'france', 'germany', 'italy', 'spain', 'portugal', 'belgium',
+  'switzerland', 'austria', 'sweden', 'norway', 'denmark', 'finland', 'poland',
+  'greece', 'turkey', 'russia', 'ukraine', 'israel', 'egypt', 'morocco',
+  'nigeria', 'kenya', 'ghana', 'brazil', 'mexico', 'argentina', 'chile',
+  'colombia', 'peru', 'singapore', 'malaysia', 'indonesia', 'thailand',
+  'vietnam', 'philippines', 'china', 'japan', 'taiwan', 'pakistan',
+  'bangladesh', 'nepal', 'qatar', 'kuwait', 'oman', 'bahrain', 'jordan',
+  'lebanon', 'iran', 'iraq',
 ]
 
-/**
- * Two-letter codes are only matched when they appear fully upper-cased, so a
- * lowercase "in" or "or" in a sentence is never mistaken for a country.
- */
 const COUNTRY_CODES = new Set([
-  'US',
-  'UK',
-  'UAE',
-  'IN',
-  'DE',
-  'FR',
-  'IT',
-  'ES',
-  'NL',
-  'SE',
-  'NO',
-  'CA',
-  'AU',
-  'NZ',
-  'JP',
-  'CN',
-  'SG',
-  'ZA',
-  'BR',
-  'MX',
-  'IE',
-  'CH',
-  'AT',
-  'BE',
-  'DK',
-  'FI',
-  'PL',
-  'PT',
-  'GR',
-  'TR',
-  'AE',
-  'IL',
+  'US', 'UK', 'UAE', 'IN', 'DE', 'FR', 'IT', 'ES', 'NL', 'SE', 'NO',
+  'CA', 'AU', 'NZ', 'JP', 'CN', 'SG', 'ZA', 'BR', 'MX', 'IE', 'CH',
+  'AT', 'BE', 'DK', 'FI', 'PL', 'PT', 'GR', 'TR', 'AE', 'IL',
 ])
 
 const US_STATE_CODES = new Set([
@@ -404,143 +271,61 @@ const US_STATE_CODES = new Set([
 ])
 
 const REGION_NAMES = [
-  'andhra pradesh',
-  'himachal pradesh',
-  'uttar pradesh',
-  'madhya pradesh',
-  'tamil nadu',
-  'west bengal',
-  'new south wales',
-  'western australia',
-  'south australia',
-  'british columbia',
-  'newfoundland',
-  'nova scotia',
-  'ontario',
-  'quebec',
-  'alberta',
-  'assam',
-  'bihar',
-  'chhattisgarh',
-  'gujarat',
-  'haryana',
-  'jharkhand',
-  'karnataka',
-  'kerala',
-  'maharashtra',
-  'manipur',
-  'meghalaya',
-  'mizoram',
-  'nagaland',
-  'odisha',
-  'orissa',
-  'punjab',
-  'rajasthan',
-  'sikkim',
-  'telangana',
-  'tripura',
-  'uttarakhand',
-  'arunachal',
-  'andaman',
-  'lakshadweep',
-  'puducherry',
-  'pondicherry',
-  'chandigarh',
-  'alabama',
-  'arizona',
-  'arkansas',
-  'california',
-  'colorado',
-  'connecticut',
-  'delaware',
-  'florida',
-  'georgia',
-  'hawaii',
-  'idaho',
-  'illinois',
-  'indiana',
-  'iowa',
-  'kansas',
-  'kentucky',
-  'louisiana',
-  'maine',
-  'maryland',
-  'massachusetts',
-  'michigan',
-  'minnesota',
-  'mississippi',
-  'missouri',
-  'montana',
-  'nebraska',
-  'nevada',
-  'ohio',
-  'oklahoma',
-  'oregon',
-  'pennsylvania',
-  'tennessee',
-  'texas',
-  'utah',
-  'vermont',
-  'virginia',
-  'washington',
-  'wisconsin',
-  'wyoming',
+  'andhra pradesh', 'himachal pradesh', 'uttar pradesh', 'madhya pradesh',
+  'arunachal pradesh', 'tamil nadu', 'west bengal', 'jammu and kashmir',
+  'jammu & kashmir', 'dadra and nagar haveli', 'daman and diu',
+  'new south wales', 'western australia', 'south australia', 'british columbia',
+  'newfoundland', 'nova scotia', 'ontario', 'quebec', 'alberta',
+  'assam', 'bihar', 'chhattisgarh', 'delhi', 'new delhi', 'goa', 'gujarat',
+  'haryana', 'jharkhand', 'karnataka', 'kerala', 'ladakh', 'maharashtra',
+  'manipur', 'meghalaya', 'mizoram', 'nagaland', 'odisha', 'orissa', 'punjab',
+  'rajasthan', 'sikkim', 'telangana', 'tripura', 'uttarakhand', 'uttaranchal',
+  'andaman', 'lakshadweep', 'puducherry', 'pondicherry', 'chandigarh',
+  'alabama', 'arizona', 'arkansas', 'california', 'colorado', 'connecticut',
+  'delaware', 'florida', 'georgia', 'hawaii', 'idaho', 'illinois', 'indiana',
+  'iowa', 'kansas', 'kentucky', 'louisiana', 'maine', 'maryland',
+  'massachusetts', 'michigan', 'minnesota', 'mississippi', 'missouri',
+  'montana', 'nebraska', 'nevada', 'ohio', 'oklahoma', 'oregon',
+  'pennsylvania', 'tennessee', 'texas', 'utah', 'vermont', 'virginia',
+  'washington', 'wisconsin', 'wyoming',
+]
+
+const MAJOR_CITIES = [
+  'bengaluru', 'bangalore', 'mumbai', 'new delhi', 'delhi', 'chennai', 'madras',
+  'kolkata', 'calcutta', 'hyderabad', 'pune', 'ahmedabad', 'surat', 'jaipur',
+  'lucknow', 'kanpur', 'nagpur', 'indore', 'thane', 'bhopal', 'visakhapatnam',
+  'patna', 'vadodara', 'ghaziabad', 'ludhiana', 'agra', 'nashik', 'faridabad',
+  'meerut', 'rajkot', 'varanasi', 'srinagar', 'aurangabad', 'dhanbad',
+  'amritsar', 'navi mumbai', 'prayagraj', 'allahabad', 'ranchi', 'howrah',
+  'coimbatore', 'jabalpur', 'gwalior', 'vijayawada', 'jodhpur', 'madurai',
+  'raipur', 'kota', 'chandigarh', 'guwahati', 'solapur', 'hubballi', 'hubli',
+  'mysuru', 'mysore', 'tiruchirappalli', 'tiruppur', 'gurugram', 'gurgaon',
+  'noida', 'greater noida', 'kochi', 'cochin', 'thiruvananthapuram',
+  'trivandrum', 'bhubaneswar', 'dehradun', 'udaipur', 'mangalore', 'mangaluru',
+  'london', 'new york', 'san francisco', 'singapore', 'dubai', 'toronto',
+  'sydney', 'melbourne', 'tokyo', 'paris', 'berlin', 'munich', 'amsterdam',
 ]
 
 const STREET_TOKENS = [
-  'street',
-  'st',
-  'road',
-  'rd',
-  'avenue',
-  'ave',
-  'lane',
-  'ln',
-  'drive',
-  'dr',
-  'boulevard',
-  'blvd',
-  'suite',
-  'ste',
-  'floor',
-  'fl',
-  'block',
-  'plot',
-  'tower',
-  'building',
-  'bldg',
-  'apartment',
-  'apt',
-  'marg',
-  'highway',
-  'hwy',
-  'park',
-  'plaza',
-  'square',
-  'court',
-  'ct',
-  'place',
-  'pl',
-  'via',
-  'viale',
-  'corso',
-  'rue',
-  'avenida',
-  'calle',
-  'platz',
-  'gasse',
-  'weg',
-  'straat',
+  'street', 'st', 'road', 'rd', 'avenue', 'ave', 'lane', 'ln', 'drive', 'dr',
+  'boulevard', 'blvd', 'suite', 'ste', 'floor', 'fl', 'block', 'plot', 'tower',
+  'building', 'bldg', 'apartment', 'apt', 'marg', 'highway', 'hwy', 'park',
+  'plaza', 'square', 'court', 'ct', 'place', 'pl', 'via', 'viale', 'corso',
+  'rue', 'avenida', 'calle', 'platz', 'gasse', 'weg', 'straat',
+  // Indian address markers
+  'flat', 'survey', 'door', 'shop', 'sco', 'scf', 'sector', 'phase', 'stage',
+  'cross', 'main', 'nagar', 'colony', 'vihar', 'enclave', 'layout', 'extn',
+  'extension', 'chowk', 'bazaar', 'bazar', 'puram', 'puri', 'ganj', 'bagh',
+  'opp', 'opposite', 'near', 'behind', 'beside', 'above', 'taluk', 'tehsil',
+  'dist', 'district', 'complex', 'arcade', 'centre', 'center', 'chambers',
+  'bhavan', 'bhawan', 'sadan', 'niwas', 'kunj', 'industrial', 'estate',
 ]
 
 const STREET_TOKEN_SET: ReadonlySet<string> = new Set(STREET_TOKENS)
 
 interface WorkLine {
-  /** Line text with already-extracted values blanked out. */
   text: string
-  /** The line exactly as OCR produced it, used where blanking would hide context. */
   original: string
-  /** Set once a field has claimed this line, so it cannot feed `notes`. */
   consumed: boolean
 }
 
@@ -560,10 +345,6 @@ function tokens(value: string): string[] {
     .filter((token) => token !== '')
 }
 
-/**
- * Dictionaries hold bare words, but OCR keeps the punctuation that was printed
- * on the card ("Pvt." / "Ltd."), so tokens are stripped before comparison.
- */
 function normalizeToken(token: string): string {
   return token.toLowerCase().replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, '')
 }
@@ -573,7 +354,7 @@ function containsToken(value: string, dictionary: ReadonlySet<string>): boolean 
 }
 
 function stripTrailingPunctuation(value: string): string {
-  return value.replace(/^[\s,;|]+|[\s,;|]+$/g, '')
+  return value.replace(/^[\s,;|/]+|[\s,;|/]+$/g, '')
 }
 
 function collapse(value: string): string {
@@ -598,14 +379,11 @@ function setField(
   return true
 }
 
-/** Adds a value to a single-line notes field, separated by newlines. */
 function appendNote(fields: ContactFields, value: string): void {
   const cleaned = collapse(value)
 
   if (cleaned === '') return
 
-  // `asText` because `fields` comes off a stored record during a merge, and a
-  // record written before a field existed has nothing here.
   const existing = asText(fields.notes).trim()
   fields.notes = existing === '' ? cleaned : `${existing}\n${cleaned}`
 }
@@ -635,10 +413,6 @@ function isUrlLike(value: string): boolean {
   )
 }
 
-/**
- * Pulls the first dictionary match out of a line, longest phrase first so
- * "united kingdom" wins over "kingdom"-style false positives.
- */
 function extractPhrase(
   value: string,
   phrases: readonly string[],
@@ -647,8 +421,8 @@ function extractPhrase(
 
   for (const phrase of phrases) {
     const pattern = new RegExp(
-      `(^|[^A-Za-z])(${phrase.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')})(?![A-Za-z])`,
-      'i',
+      `(^|[^\\p{L}])(${phrase.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')})(?![\\p{L}])`,
+      'iu',
     )
     const match = pattern.exec(value)
 
@@ -689,7 +463,6 @@ function extractUppercaseToken(
   return best
 }
 
-/** Replaces the matched slice with blanks so offsets of later matches hold. */
 function blankOut(value: string, index: number, length: number): string {
   return (
     value.slice(0, index) + ' '.repeat(length) + value.slice(index + length)
@@ -700,7 +473,6 @@ function removeMatch(line: WorkLine, index: number, length: number): void {
   line.text = blankOut(line.text, index, length)
 }
 
-/** Collects phone candidates that are not embedded in words or other values. */
 function findPhoneCandidates(line: WorkLine): string[] {
   const found: string[] = []
   const pattern = new RegExp(PHONE_PATTERN.source, 'g')
@@ -710,8 +482,10 @@ function findPhoneCandidates(line: WorkLine): string[] {
     const raw = match[0]
     const before = line.text[match.index - 1] ?? ''
     const after = line.text[match.index + raw.length] ?? ''
+    const prefixContext = line.text.slice(Math.max(0, match.index - 20), match.index)
 
-    if (/[A-Za-z@]/.test(before) || /[A-Za-z@]/.test(after)) continue
+    if (/[\p{L}@]/u.test(before) || /[\p{L}@]/u.test(after)) continue
+    if (NON_PHONE_ID_PREFIX.test(prefixContext)) continue
     if (!isPhoneLike(raw)) continue
 
     found.push(collapse(raw))
@@ -721,20 +495,48 @@ function findPhoneCandidates(line: WorkLine): string[] {
   return found
 }
 
-function assignPhone(fields: ContactFields, value: string): void {
+function assignPhone(
+  fields: ContactFields,
+  value: string,
+  preferPrimary = false,
+): void {
+  const cleaned = collapse(value)
+  if (cleaned === '') return
+
   if (fields.phone === '') {
-    fields.phone = collapse(value)
+    fields.phone = cleaned
     return
   }
 
-  if (fields.alternatePhone === '' && fields.phone !== collapse(value)) {
-    fields.alternatePhone = collapse(value)
+  if (preferPrimary && fields.alternatePhone === '' && fields.phone !== cleaned) {
+    fields.alternatePhone = fields.phone
+    fields.phone = cleaned
+    return
+  }
+
+  if (fields.alternatePhone === '' && fields.phone !== cleaned) {
+    fields.alternatePhone = cleaned
   }
 }
 
-function looksLikeNameCandidate(text: string): boolean {
+/** Strips trailing academic/professional credentials ("Jane Doe, PhD" -> "Jane Doe"). */
+function stripCredentials(text: string): string {
+  const parts = collapse(text).split(',').map((p) => p.trim()).filter(Boolean)
+  if (parts.length > 1) {
+    const tailWords = tokens(parts[parts.length - 1]).map(normalizeToken)
+    if (tailWords.length > 0 && tailWords.every((w) => CREDENTIAL_TOKENS.has(w))) {
+      return parts.slice(0, -1).join(', ')
+    }
+  }
+  return text
+}
+
+function looksLikeNameCandidate(rawText: string): boolean {
+  const text = stripCredentials(rawText)
+
   if (/\d/.test(text)) return false
   if (/[@]/.test(text)) return false
+  if (GSTIN_PATTERN.test(text) || CIN_PATTERN.test(text)) return false
 
   URL_PATTERN.lastIndex = 0
   if (URL_PATTERN.test(text)) return false
@@ -744,14 +546,13 @@ function looksLikeNameCandidate(text: string): boolean {
 
   if (parts.length < 2 || parts.length > 5) return false
 
-  // Honorifics are dropped first: "Dr." would otherwise collide with the
-  // street abbreviation "dr" and "Mr." reads like a title keyword.
   const meaningful = parts.filter(
-    (part) => !HONORIFICS.has(normalizeToken(part)),
+    (part) =>
+      !HONORIFICS.has(normalizeToken(part)) &&
+      !CREDENTIAL_TOKENS.has(normalizeToken(part)),
   )
 
-  if (meaningful.length < 2) return false
-  if (meaningful.length > 5) return false
+  if (meaningful.length < 2 || meaningful.length > 5) return false
 
   const remaining = meaningful.join(' ')
 
@@ -760,15 +561,23 @@ function looksLikeNameCandidate(text: string): boolean {
   if (containsToken(remaining, DEPARTMENT_TOKENS)) return false
   if (containsToken(remaining, STREET_TOKEN_SET)) return false
 
-  return meaningful.every((part) => /^[A-Z][A-Za-z'’-]*\.?$/.test(part))
+  // Supports Latin accented letters, hyphens, apostrophes, and non-Latin scripts
+  // (e.g. Devanagari words on bilingual Indian cards).
+  return meaningful.every(
+    (part) =>
+      /^[\p{Lu}][\p{L}'’-]*\.?$/u.test(part) ||
+      /^[\p{Lo}\p{M}]{2,}$/u.test(part),
+  )
 }
 
 function splitFullName(fullName: string): {
   firstName: string
   lastName: string
 } {
-  const parts = tokens(fullName).filter(
-    (part) => !HONORIFICS.has(part.toLowerCase().replace(/\./g, '')),
+  const parts = tokens(stripCredentials(fullName)).filter(
+    (part) =>
+      !HONORIFICS.has(normalizeToken(part)) &&
+      !CREDENTIAL_TOKENS.has(normalizeToken(part)),
   )
 
   if (parts.length < 2) return { firstName: '', lastName: '' }
@@ -792,14 +601,15 @@ function findName(lines: WorkLine[], startIndex: number): number {
 
     if (!looksLikeNameCandidate(text)) continue
 
-    const parts = tokens(text)
+    const parts = tokens(stripCredentials(text))
     let score = 10
 
-    if (parts.length === 2) score += 4
+    if (parts.length === 2 || parts.length === 3) score += 4
     if (index < lines.length / 2) score += 3
     if (/\s/.test(text)) score += 1
-    // Card layouts usually put the person in the top half; a small nudge for
-    // earlier lines keeps ties resolved the same way on every run.
+    // Slight preference for Title Case over ALL-CAPS (ALL-CAPS is often a company logo).
+    if (/[a-z]/.test(text)) score += 2
+
     score += Math.max(0, (lines.length - index) / lines.length)
 
     if (score > bestScore) {
@@ -826,14 +636,15 @@ function findByTokens(
 }
 
 /**
- * Business cards put a postcode either on its own after a comma
- * ("Bengaluru, 560001") or glued to the city ("Bengaluru 560001").
+ * Matches US ZIP ("94105", "94105-1234"), Indian 6-digit PIN ("560001", "560 001"),
+ * or UK/Canadian alphanumeric postcodes ("SW1A 1AA", "M5V 2T6").
  */
-const POSTCODE_PATTERN = /\b\d{4,6}\b/
+const POSTCODE_PATTERN =
+  /\b(?:\d{5}(?:-\d{4})?|\d{3}\s?\d{3}|\d{4,5}|[A-Z]{1,2}\d[A-Z\d]?\s?\d[A-Z]{2}|[A-Z]\d[A-Z]\s?\d[A-Z]\d)\b/i
 
 function matchPostcode(value: string): string | null {
   const match = POSTCODE_PATTERN.exec(value)
-  return match === null ? null : match[0]
+  return match === null ? null : collapse(match[0])
 }
 
 function stripPostcode(value: string): string {
@@ -841,11 +652,40 @@ function stripPostcode(value: string): string {
 }
 
 function looksLikeAllCapsLine(text: string): boolean {
-  const letters = text.replace(/[^A-Za-z]/g, '')
+  const letters = text.replace(/[^\p{L}]/gu, '')
 
   if (letters.length < 3) return false
 
-  return letters === letters.toUpperCase() && /[A-Z]{3}/.test(letters)
+  return letters === letters.toUpperCase() && /\p{Lu}{3}/u.test(letters)
+}
+
+/**
+ * Splits lines containing inline separators (`|`, `•`, ` · `, ` // `) so
+ * "Jane Doe | CEO" or "a@b.com | +91 98765 43210" become individual segments.
+ */
+function splitRawLines(rawText: string): WorkLine[] {
+  const normalized = rawText
+    .replace(/[\u2018\u2019\u201b\u2032]/g, "'")
+    .replace(/[\u201c\u201d\u201f\u2033]/g, '"')
+    .replace(/[\u2010-\u2015\u2212]/g, '-')
+
+  const result: WorkLine[] = []
+
+  for (const rawLine of normalized.split(/\r?\n/)) {
+    const cleaned = rawLine.replace(/[ \t]+/g, ' ').trim()
+    if (cleaned === '') continue
+
+    const segments = cleaned
+      .split(/\s*(?:\||[\u2022\u25aa\u25cf\u00b7]|(?<!:)\/\/)\s*/)
+      .map((s) => s.trim())
+      .filter((s) => s !== '')
+
+    for (const seg of segments) {
+      result.push({ text: seg, original: seg, consumed: false })
+    }
+  }
+
+  return result
 }
 
 /**
@@ -853,17 +693,9 @@ function looksLikeAllCapsLine(text: string): boolean {
  */
 export function parseContactText(rawText: string): ParsedContact {
   const fields = emptyContactFields()
+  const lines: WorkLine[] = splitRawLines(rawText)
+  let primaryWasPreferred = false
 
-  const lines: WorkLine[] = normalizeWhitespace(rawText)
-    .split(/\r?\n/)
-    .filter((line) => line !== '')
-    .map((line) => ({ text: line, original: line, consumed: false }))
-
-  /**
-   * Stores a value and, by default, marks any line containing it as claimed so
-   * it cannot also feed `notes`. Country and state opt out: they are usually a
-   * fragment of the same line the city and address come from.
-   */
   const assign = (
     key: ContactTextField,
     value: string,
@@ -874,8 +706,6 @@ export function parseContactText(rawText: string): ParsedContact {
     if (didSet && autoConsume) {
       const cleaned = collapse(value)
 
-      // Only claim the whole line for longer values, so a short match such as
-      // the state "IN" cannot swallow an unrelated line containing "MINI".
       if (cleaned.length >= 4) {
         for (const line of lines) {
           if (collapse(line.text).includes(cleaned)) line.consumed = true
@@ -909,8 +739,13 @@ export function parseContactText(rawText: string): ParsedContact {
       EMAIL_PATTERN.lastIndex = 0
       assign('email', emailMatch === null ? value : emailMatch[0])
     } else if (target === 'phone' || target === 'alternatePhone') {
-      if (isPhoneLike(value)) assignPhone(fields, value)
-      else appendNote(fields, `${labelMatch[1]}: ${value}`)
+      const isPrimaryLabel = target === 'phone'
+      if (isPhoneLike(value)) {
+        assignPhone(fields, value, isPrimaryLabel && !primaryWasPreferred)
+        if (isPrimaryLabel) primaryWasPreferred = true
+      } else {
+        appendNote(fields, `${labelMatch[1]}: ${value}`)
+      }
     } else {
       assign(target, value)
     }
@@ -943,7 +778,9 @@ export function parseContactText(rawText: string): ParsedContact {
       (target === 'phone' || target === 'alternatePhone') &&
       isPhoneLike(value)
     ) {
-      assignPhone(fields, value)
+      const isPrimaryLabel = target === 'phone'
+      assignPhone(fields, value, isPrimaryLabel && !primaryWasPreferred)
+      if (isPrimaryLabel) primaryWasPreferred = true
     } else {
       continue
     }
@@ -951,7 +788,7 @@ export function parseContactText(rawText: string): ParsedContact {
     line.consumed = true
   }
 
-  // 3. Short phone labels such as "M:", "T:", "F:".
+  // 3. Short phone labels such as "M:", "Mob:", "T:", "Ph:", "F:", "WA:".
   for (const line of lines) {
     if (line.consumed) continue
 
@@ -959,9 +796,11 @@ export function parseContactText(rawText: string): ParsedContact {
 
     if (shortMatch === null) continue
 
-    const target = SHORT_PHONE_LABELS[shortMatch[1].toLowerCase()]
+    const shortKey = shortMatch[1].toLowerCase()
+    const isPrimary = PRIMARY_PHONE_SHORT_LABELS.has(shortKey)
+    const isAlt = ALTERNATE_PHONE_SHORT_LABELS.has(shortKey)
 
-    if (target === undefined) continue
+    if (!isPrimary && !isAlt) continue
 
     const value = shortMatch[2]
     const phoneCandidates = isPhoneLike(value)
@@ -970,11 +809,14 @@ export function parseContactText(rawText: string): ParsedContact {
 
     if (phoneCandidates.length === 0) continue
 
-    for (const candidate of phoneCandidates) assignPhone(fields, candidate)
+    for (const candidate of phoneCandidates) {
+      assignPhone(fields, candidate, isPrimary && !primaryWasPreferred)
+      if (isPrimary) primaryWasPreferred = true
+    }
     line.consumed = true
   }
 
-  // 4. Email addresses, then links, lifted out of the remaining text.
+  // 4. Email addresses, then LinkedIn and websites.
   for (const line of lines) {
     if (fields.email !== '') break
 
@@ -1014,9 +856,10 @@ export function parseContactText(rawText: string): ParsedContact {
   }
   URL_PATTERN.lastIndex = 0
 
-  // 5. Phone numbers, in reading order.
+  // 5. Remaining phone numbers, in reading order (skip GSTIN/CIN lines).
   for (const line of lines) {
     if (fields.phone !== '' && fields.alternatePhone !== '') break
+    if (GSTIN_PATTERN.test(line.text) || CIN_PATTERN.test(line.text)) continue
 
     for (const candidate of findPhoneCandidates(line)) {
       assignPhone(fields, candidate)
@@ -1028,9 +871,9 @@ export function parseContactText(rawText: string): ParsedContact {
     const nameIndex = findName(lines, 0)
 
     if (nameIndex !== -1) {
-      const text = collapse(lines[nameIndex].text)
-      const parts = tokens(text).filter(
-        (part) => !HONORIFICS.has(part.toLowerCase().replace(/\./g, '')),
+      const cleaned = stripCredentials(collapse(lines[nameIndex].text))
+      const parts = tokens(cleaned).filter(
+        (part) => !HONORIFICS.has(normalizeToken(part)),
       )
 
       assign('fullName', parts.join(' '))
@@ -1050,7 +893,7 @@ export function parseContactText(rawText: string): ParsedContact {
     if (fields.lastName === '') fields.lastName = derived.lastName
   }
 
-  // 7. Company: legal suffixes first, then an upper-case line as a fallback.
+  // 7. Company: legal/business suffixes first, then an all-caps line fallback.
   if (fields.company === '') {
     const companyIndex = findByTokens(lines, COMPANY_TOKENS)
 
@@ -1059,7 +902,11 @@ export function parseContactText(rawText: string): ParsedContact {
       lines[companyIndex].consumed = true
     } else {
       const upperIndex = lines.findIndex(
-        (line) => !line.consumed && looksLikeAllCapsLine(line.text),
+        (line) =>
+          !line.consumed &&
+          !GSTIN_PATTERN.test(line.text) &&
+          !CIN_PATTERN.test(line.text) &&
+          looksLikeAllCapsLine(line.text),
       )
 
       if (upperIndex !== -1) {
@@ -1107,7 +954,7 @@ export function parseContactText(rawText: string): ParsedContact {
     }
   }
 
-  // 9. Location: country, then state, then address and city.
+  // 9. Location: country, then state, then city, then multi-line street address.
   if (fields.country === '') {
     for (const line of lines) {
       if (line.consumed) continue
@@ -1155,12 +1002,21 @@ export function parseContactText(rawText: string): ParsedContact {
   let postcode = ''
 
   if (fields.city === '') {
-    // Address lines are read from the original text: blanking the state and
-    // country out first would hide which comma-separated segment held them.
     for (const line of lines) {
       if (line.consumed) continue
 
-      // A street line is address detail, never a city.
+      // Check known major cities first if the line has city + state/postcode.
+      const cityHit = extractPhrase(line.text, MAJOR_CITIES)
+      if (cityHit !== null) {
+        assign('city', cityHit.match, false)
+        postcode = postcode || matchPostcode(line.text) || ''
+        removeMatch(line, cityHit.index, cityHit.length)
+        if (collapse(stripPostcode(line.text)) === '') {
+          line.consumed = true
+        }
+        break
+      }
+
       if (containsToken(line.original, STREET_TOKEN_SET)) continue
 
       const segments = line.original
@@ -1183,18 +1039,15 @@ export function parseContactText(rawText: string): ParsedContact {
       if (regionIndex > 0) {
         cityIndex = regionIndex - 1
       } else if (regionIndex === -1) {
-        // No region on this line. Only trust a trailing postcode, as in
-        // "221B Baker Street, London, SW1A 1AA".
         const last = segments[segments.length - 1]
-
-        if (/^\d{4,6}[A-Za-z]?$/.test(last)) cityIndex = segments.length - 2
+        if (matchPostcode(last) !== null) cityIndex = segments.length - 2
       }
 
       if (cityIndex < 0) continue
 
       const cityCandidate = stripPostcode(segments[cityIndex])
 
-      if (!/[A-Za-z]{2}/.test(cityCandidate)) continue
+      if (!/[\p{L}]{2}/u.test(cityCandidate)) continue
 
       assign('city', cityCandidate)
 
@@ -1216,38 +1069,55 @@ export function parseContactText(rawText: string): ParsedContact {
   }
 
   if (fields.address === '') {
-    const streetIndex = findByTokens(lines, STREET_TOKEN_SET)
+    const addressLines: string[] = []
 
-    if (streetIndex !== -1) {
-      assign('address', lines[streetIndex].text)
-      lines[streetIndex].consumed = true
+    for (const line of lines) {
+      if (line.consumed) continue
+
+      const cleaned = collapse(line.text)
+      if (cleaned === '') continue
+      if (GSTIN_PATTERN.test(cleaned) || CIN_PATTERN.test(cleaned)) continue
+
+      const isStreet = containsToken(line.text, STREET_TOKEN_SET)
+      const hasNumberedAddr = /^\s*(?:#|no\.?\s*)?\d+[A-Za-z/-]*[\s,]/i.test(cleaned)
+      const hasPostcode = matchPostcode(cleaned) !== null
+
+      if (isStreet || hasNumberedAddr || (addressLines.length > 0 && hasPostcode)) {
+        const linePostal = matchPostcode(cleaned)
+        if (linePostal !== null && postcode === '') {
+          postcode = linePostal
+        }
+        const withoutPost = stripPostcode(cleaned)
+        if (withoutPost !== '') addressLines.push(withoutPost)
+        line.consumed = true
+      }
+    }
+
+    if (addressLines.length > 0) {
+      assign('address', addressLines.join(', '))
     }
   }
 
-  // Keep the postcode with the address rather than dropping it on the floor.
   if (postcode !== '') {
-    if (fields.address !== '') {
+    if (fields.address !== '' && !fields.address.includes(postcode)) {
       fields.address = `${fields.address}, ${postcode}`
-    } else if (fields.city !== '') {
+    } else if (fields.city !== '' && !fields.city.includes(postcode)) {
       fields.city = `${fields.city}, ${postcode}`
-    } else {
+    } else if (fields.address === '' && fields.city === '') {
       appendNote(fields, postcode)
     }
   }
 
-  // 10. Anything left over is extra card text, surfaced as notes.
+  // 10. Anything left over is extra card text (e.g. GSTIN, tagline), surfaced as notes.
   const leftover = lines
     .filter((line) => !line.consumed)
     .map((line) => collapse(line.text))
-    .filter((line) => /[A-Za-z]{2}/.test(line))
+    .filter((line) => /[\p{L}]{2}/u.test(line))
 
   for (const line of leftover) {
     appendNote(fields, line)
   }
 
-  // Truncated by code point, not by UTF-16 code unit: a plain `slice` can cut
-  // an emoji in half, and the orphaned surrogate then becomes U+FFFD in every
-  // export format.
   fields.notes = truncateToCodePoints(fields.notes, MAX_NOTES_LENGTH)
 
   return { fields, diagnostics: buildDiagnostics(fields) }

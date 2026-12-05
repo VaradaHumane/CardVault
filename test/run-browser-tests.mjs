@@ -93,6 +93,7 @@ function listen(server) {
 }
 
 function close(server) {
+  server.closeAllConnections?.()
   return new Promise((resolve) => server.close(() => resolve()))
 }
 
@@ -144,8 +145,9 @@ async function main() {
   let stderr = ''
   browser.stderr.on('data', (chunk) => { stderr += chunk })
 
+  let timeoutId
   const timeout = new Promise((_, reject) => {
-    setTimeout(
+    timeoutId = setTimeout(
       () => reject(new Error(`browser tests timed out after ${TIMEOUT_MS}ms`)),
       TIMEOUT_MS,
     )
@@ -161,6 +163,7 @@ async function main() {
     process.exitCode = 1
     outcome = null
   } finally {
+    clearTimeout(timeoutId)
     // Chrome keeps writing to its profile until it has actually exited, so the
     // kill is followed by a wait for the process before the directory is removed.
     // Cleanup is best effort: a leftover temp profile must never fail the run.
@@ -197,6 +200,10 @@ async function main() {
     console.error(`\n${outcome.failed} browser check(s) failed.`)
     process.exit(1)
   }
+
+  // Vite/esbuild worker handles can outlive `vite.close()`, so exit explicitly
+  // once cleanup and reporting have finished.
+  process.exit(0)
 }
 
 main().catch((error) => {

@@ -17,10 +17,12 @@ import {
   makeFile,
   synthesiseJpegHeader,
 } from '../helpers/synthetic-image'
-import { assertEqual, assertTrue, publish, run } from '../helpers/harness'
+import { assertEqual, assertTrue, run } from '../helpers/harness'
 import { readImageDimensions } from '../../src/lib/imageDimensions'
 import {
+  createEnhancedOcrCanvas,
   describePrepareFailure,
+  detectCardPolarity,
   getOcrTargetSize,
   ImagePrepareError,
   MAX_OCR_DIMENSION,
@@ -278,14 +280,56 @@ const tests: Array<[string, () => Promise<void> | void]> = [
       )
     },
   ],
+  [
+    'rotation and cropping update the prepared bitmap dimensions',
+    async () => {
+      const file = await makeEncodedFile(800, 400)
+      const rotated = await prepareImageForOcr(file, { rotationDeg: 90 })
+
+      assertEqual(rotated.width, 400, '90deg rotation swaps width')
+      assertEqual(rotated.height, 800, '90deg rotation swaps height')
+
+      const cropped = await prepareImageForOcr(file, {
+        crop: { x: 0.25, y: 0.25, width: 0.5, height: 0.5 },
+      })
+
+      assertEqual(cropped.width, 400, '50% width crop halves width')
+      assertEqual(cropped.height, 200, '50% height crop halves height')
+    },
+  ],
+  [
+    'dark card polarity is detected and inverted for OCR',
+    () => {
+      const darkCanvas = document.createElement('canvas')
+      darkCanvas.width = 200
+      darkCanvas.height = 120
+      const ctx = darkCanvas.getContext('2d')!
+      ctx.fillStyle = '#121417'
+      ctx.fillRect(0, 0, 200, 120)
+      ctx.fillStyle = '#f5f5f5'
+      ctx.fillRect(40, 45, 120, 12)
+
+      assertEqual(detectCardPolarity(darkCanvas), 'dark', 'dark card detected')
+
+      const inverted = createEnhancedOcrCanvas(darkCanvas, { invert: true })
+      const cornerPixel = inverted.getContext('2d')!.getImageData(2, 2, 1, 1).data
+      assertTrue(
+        cornerPixel[0] > 220,
+        'dark background becomes white after inversion',
+        `got ${cornerPixel[0]}`,
+      )
+    },
+  ],
 ]
 
-async function main(): Promise<void> {
+/**
+ * Exposed as a suite so `main.ts` can run every browser suite in one page.
+ *
+ * Publishing moved out to the orchestrator so a single results POST covers all
+ * suites, rather than each suite racing to report and the first one winning.
+ */
+export default async function runImagePrepareSuite(): Promise<void> {
   for (const [name, body] of tests) {
     await run(name, body)
   }
-
-  publish()
 }
-
-void main()

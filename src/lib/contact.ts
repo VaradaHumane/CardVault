@@ -63,6 +63,8 @@ export function createContact(input: {
   fields: ContactFields
   ocr: OcrMeta
   sourceImage: SourceImageMeta | null
+  favorite?: boolean
+  tags?: string[]
   id?: string
 }): Contact {
   const timestamp = new Date().toISOString()
@@ -72,6 +74,8 @@ export function createContact(input: {
     fields: input.fields,
     ocr: input.ocr,
     sourceImage: input.sourceImage,
+    ...(input.favorite ? { favorite: true } : {}),
+    ...(input.tags && input.tags.length > 0 ? { tags: input.tags } : {}),
     createdAt: timestamp,
     updatedAt: timestamp,
   }

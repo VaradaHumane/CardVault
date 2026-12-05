@@ -47,10 +47,13 @@ export type ImageOrigin = 'camera' | 'upload'
 /**
  * Metadata about the image a contact was created from.
  *
- * Only metadata is kept. The image bytes are intentionally *not* stored on the
- * contact: keeping large blobs inline would make IndexedDB writes and Excel
- * exports heavy. Storing the blob separately (keyed by `contactId`) is a later
- * decision.
+ * Only metadata lives on the contact row. The image bytes are kept in a separate
+ * `contactImages` object store keyed by `contactId` (see `src/lib/db.ts`), so that
+ * field edits cannot overwrite the photo and exports do not have to read it.
+ *
+ * `sourceImage` may be null even for a contact that *does* have a stored photo:
+ * a photo can be attached or replaced after the contact was created. The photo is
+ * therefore never inferred from this record.
  */
 export interface SourceImageMeta {
   fileName: string
@@ -79,9 +82,54 @@ export interface Contact {
   fields: ContactFields
   ocr: OcrMeta
   sourceImage: SourceImageMeta | null
+  /** Optional user-pinned star for quick access. */
+  favorite?: boolean
+  /** Optional category tags (e.g. Client, Vendor, Doctor). */
+  tags?: string[]
   /** ISO 8601 timestamps. */
   createdAt: string
   updatedAt: string
+}
+
+export const PRESET_TAGS = [
+  'Client',
+  'Vendor',
+  'Partner',
+  'Doctor',
+  'Personal',
+] as const
+
+const FREE_EMAIL_DOMAINS = new Set([
+  'gmail.com',
+  'googlemail.com',
+  'yahoo.com',
+  'yahoo.co.in',
+  'yahoo.co.uk',
+  'ymail.com',
+  'outlook.com',
+  'hotmail.com',
+  'live.com',
+  'msn.com',
+  'icloud.com',
+  'me.com',
+  'mac.com',
+  'rediffmail.com',
+  'proton.me',
+  'protonmail.com',
+  'aol.com',
+  'zoho.com',
+])
+
+/** Suggests a company website from a work email address, or null for free webmail. */
+export function suggestWebsiteFromEmail(email: string): string | null {
+  const trimmed = email.trim().toLowerCase()
+  const atIndex = trimmed.lastIndexOf('@')
+  if (atIndex === -1) return null
+
+  const domain = trimmed.slice(atIndex + 1)
+  if (!domain.includes('.') || FREE_EMAIL_DOMAINS.has(domain)) return null
+
+  return `https://${domain}`
 }
 
 export interface ContactFieldDef {
@@ -391,4 +439,16 @@ export function contactDisplayDetail(fields: ContactFields): string {
     .map((part) => part.trim())
     .filter((part) => part !== '')
     .join(' · ')
+}
+
+export function contactInitials(fields: ContactFields): string {
+  const name = contactDisplayName(fields)
+  if (name === '') return '?'
+
+  const parts = name.split(/\s+/).filter(Boolean)
+  if (parts.length === 1) {
+    return parts[0].slice(0, 2).toUpperCase()
+  }
+
+  return `${parts[0][0] ?? ''}${parts[parts.length - 1][0] ?? ''}`.toUpperCase()
 }

@@ -1,17 +1,32 @@
 import { useMemo, useRef, useState } from 'react'
 import { Callout } from '../components/Callout'
 import { FormField } from '../components/FormField'
-import { CheckIcon, RefreshIcon } from '../components/Icon'
-import { CONTACT_FIELD_DEFS, CONTACT_FIELD_GROUPS } from '../types/contact'
+import {
+  CheckIcon,
+  GlobeIcon,
+  QrCodeIcon,
+  RefreshIcon,
+  StarIcon,
+} from '../components/Icon'
+import { TagPicker } from '../components/TagPicker'
+import { findDuplicateContacts } from '../lib/duplicates'
+import { asText } from '../lib/text'
+import {
+  CONTACT_FIELD_DEFS,
+  CONTACT_FIELD_GROUPS,
+  contactDisplayName,
+  hasBlockingIssue,
+  suggestWebsiteFromEmail,
+  validateContactFields,
+} from '../types/contact'
 import type {
+  Contact,
   ContactFieldDef,
   ContactFields,
   ContactIssue,
 } from '../types/contact'
-import { hasBlockingIssue, validateContactFields } from '../types/contact'
 import './screens.css'
 import './ReviewScreen.css'
-import { asText } from '../lib/text'
 
 type ReviewScreenProps = {
   imageUrl: string | null
@@ -21,10 +36,25 @@ type ReviewScreenProps = {
   unreadable: boolean
   diagnostics: string[]
   initialFields: ContactFields
+  /** True when a QR code on the card populated fields. */
+  qrDetected?: boolean
+  /** True when creating a contact manually without a card image. */
+  manualMode?: boolean
+  /** Existing vault contacts, used to warn about duplicates before saving. */
+  existingContacts?: Contact[]
   /** Disables the submit button while the contact is being written to storage. */
   isSaving: boolean
   onRetake: () => void
-  onSave: (fields: ContactFields) => void
+  onSave: (
+    fields: ContactFields,
+    meta: { favorite: boolean; tags: string[] },
+  ) => void
+  onUpdateExisting?: (
+    existingId: string,
+    fields: ContactFields,
+    meta: { favorite: boolean; tags: string[] },
+  ) => void
+  onOpenExisting?: (existingId: string) => void
 }
 
 export function ReviewScreen({
@@ -34,15 +64,37 @@ export function ReviewScreen({
   unreadable,
   diagnostics,
   initialFields,
+  qrDetected = false,
+  manualMode = false,
+  existingContacts = [],
   isSaving,
   onRetake,
   onSave,
+  onUpdateExisting,
+  onOpenExisting,
 }: ReviewScreenProps) {
   const [fields, setFields] = useState<ContactFields>(initialFields)
+  const [favorite, setFavorite] = useState(false)
+  const [tags, setTags] = useState<string[]>([])
   const [submitted, setSubmitted] = useState(false)
+  const [allowDuplicate, setAllowDuplicate] = useState(false)
+  const [expandedImage, setExpandedImage] = useState(false)
 
   const issues = useMemo(() => validateContactFields(fields), [fields])
   const blocked = hasBlockingIssue(issues)
+
+  const duplicates = useMemo(
+    () => findDuplicateContacts(fields, existingContacts),
+    [existingContacts, fields],
+  )
+
+  const suggestedWebsite = useMemo(
+    () =>
+      asText(fields.website).trim() === ''
+        ? suggestWebsiteFromEmail(fields.email)
+        : null,
+    [fields.email, fields.website],
+  )
 
   const issuesByField = useMemo(() => {
     const grouped = new Map<string, ContactIssue[]>()
@@ -63,6 +115,7 @@ export function ReviewScreen({
 
   const handleChange = (def: ContactFieldDef, value: string) => {
     setFields((current) => ({ ...current, [def.key]: value }))
+    setAllowDuplicate(false)
   }
 
   const summaryRef = useRef<HTMLDivElement>(null)
@@ -72,63 +125,85 @@ export function ReviewScreen({
     setSubmitted(true)
 
     if (blocked) {
-      // The summary is not in the DOM until this render commits, so the focus
-      // has to wait for it.
       queueMicrotask(() => summaryRef.current?.focus())
       return
     }
 
-    onSave(fields)
+    if (duplicates.length > 0 && !allowDuplicate) {
+      queueMicrotask(() => summaryRef.current?.focus())
+      return
+    }
+
+    onSave(fields, { favorite, tags })
   }
 
   const fillCount = CONTACT_FIELD_DEFS.filter(
     (def) => asText(fields[def.key]).trim() !== '',
   ).length
 
+  const primaryDup = duplicates[0] ?? null
+
   return (
     <div className="screen">
-      {unreadable && (
+      {qrDetected && (
+        <Callout tone="success" title="QR code read from card">
+          <p>
+            <QrCodeIcon className="inline-icon" /> Details from the card&apos;s QR
+            code were filled in automatically.
+          </p>
+        </Callout>
+      )}
+
+      {!manualMode && unreadable && !qrDetected && (
         <Callout tone="warning" title="Very little text was recognised">
           <p>
-            Try another photo: fill the frame with the card, hold the camera
-            steady, use even light and avoid shadows. You can also fill the form
-            in by hand.
+            Try rotating, cropping tighter, or switching to <strong>Dark card</strong>{' '}
+            contrast on the previous step — or fill the fields in below.
           </p>
         </Callout>
       )}
 
-      {!unreadable && ocrConfidence !== null && (
-        <Callout
-          tone={ocrConfidence < 70 ? 'warning' : 'info'}
-          title={`Text recognition confidence: ${Math.round(ocrConfidence)}%`}
-        >
-          <p>
-            Recognition is never exact. Treat every value as a suggestion and
-            check it against the card.
-          </p>
-        </Callout>
-      )}
-
-      {!unreadable && diagnostics.length > 0 && (
-        <Callout tone="info" title="Nothing was detected for these">
-          <ul>
-            {diagnostics.map((item) => (
-              <li key={item}>{item}</li>
-            ))}
-          </ul>
-        </Callout>
+      {!manualMode && !unreadable && ocrConfidence !== null && (
+        <div className="review-meta-bar">
+          <span
+            className={`confidence-pill ${
+              ocrConfidence < 70 ? 'confidence-pill--warn' : 'confidence-pill--ok'
+            }`}
+          >
+            {Math.round(ocrConfidence)}% OCR match
+          </span>
+          {diagnostics.length > 0 && (
+            <span className="review-meta-bar__note">
+              {diagnostics.length} {diagnostics.length === 1 ? 'field' : 'fields'}{' '}
+              not found — check below
+            </span>
+          )}
+        </div>
       )}
 
       {imageUrl !== null && (
-        <figure className="card-preview card-preview--compact">
-          <img
-            className="card-preview__image"
-            src={imageUrl}
-            alt="The business card these details were read from"
-          />
+        <figure
+          className={`card-preview review-preview ${
+            expandedImage ? 'review-preview--expanded' : 'card-preview--compact'
+          }`}
+        >
+          <button
+            type="button"
+            className="review-preview__toggle"
+            onClick={() => setExpandedImage((v) => !v)}
+            aria-expanded={expandedImage}
+          >
+            <img
+              className="card-preview__image"
+              src={imageUrl}
+              alt="The business card these details were read from"
+            />
+            <span className="review-preview__hint">
+              {expandedImage ? 'Shrink photo' : 'Tap to zoom'}
+            </span>
+          </button>
           <figcaption className="card-preview__caption">
-            Source image · {fillCount} of {CONTACT_FIELD_DEFS.length} fields
-            filled
+            {fillCount} of {CONTACT_FIELD_DEFS.length} fields filled
           </figcaption>
         </figure>
       )}
@@ -139,6 +214,31 @@ export function ReviewScreen({
         noValidate
         aria-busy={isSaving}
       >
+        <div className="review-quick-options">
+          <button
+            type="button"
+            className={`star-toggle ${favorite ? 'star-toggle--active' : ''}`}
+            aria-pressed={favorite}
+            onClick={() => setFavorite((f) => !f)}
+          >
+            <StarIcon className="button__icon" filled={favorite} />
+            {favorite ? 'Starred contact' : 'Star contact'}
+          </button>
+
+          {suggestedWebsite !== null && (
+            <button
+              type="button"
+              className="tag-chip"
+              onClick={() =>
+                setFields((current) => ({ ...current, website: suggestedWebsite }))
+              }
+            >
+              <GlobeIcon className="tag-chip__icon" />
+              Use {suggestedWebsite.replace(/^https:\/\//, '')}
+            </button>
+          )}
+        </div>
+
         {CONTACT_FIELD_GROUPS.map((group) => {
           const defs = CONTACT_FIELD_DEFS.filter(
             (def) => def.group === group.id,
@@ -166,13 +266,11 @@ export function ReviewScreen({
           )
         })}
 
-        {/*
-          `noValidate` turns off the browser's own "jump to the first invalid
-          field" behaviour, so the summary has to take that job: it is focused
-          on a failed submit, which puts the user at the top of the form with
-          the reasons read out, rather than leaving focus on the submit button
-          they just pressed.
-        */}
+        <fieldset className="review-group">
+          <legend className="review-group__legend">Tags</legend>
+          <TagPicker tags={tags} onChange={setTags} />
+        </fieldset>
+
         {submitted && blocked && (
           <div ref={summaryRef} tabIndex={-1}>
             <Callout tone="error" title="Fix these before saving" live>
@@ -181,6 +279,55 @@ export function ReviewScreen({
                   <li key={issue.message}>{issue.message}</li>
                 ))}
               </ul>
+            </Callout>
+          </div>
+        )}
+
+        {primaryDup !== null && !allowDuplicate && (
+          <div ref={blocked ? undefined : summaryRef} tabIndex={-1}>
+            <Callout tone="warning" title="Possible duplicate contact" live>
+              <p>
+                Matches{' '}
+                <strong>
+                  {contactDisplayName(primaryDup.fields) || 'an existing contact'}
+                </strong>
+                {primaryDup.fields.company ? ` (${primaryDup.fields.company})` : ''}.
+              </p>
+              <div className="duplicate-actions">
+                {onUpdateExisting && (
+                  <button
+                    type="button"
+                    className="button-primary"
+                    disabled={isSaving}
+                    onClick={() =>
+                      onUpdateExisting(primaryDup.id, fields, { favorite, tags })
+                    }
+                  >
+                    Update existing
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="button-secondary"
+                  disabled={isSaving}
+                  onClick={() => {
+                    setAllowDuplicate(true)
+                    onSave(fields, { favorite, tags })
+                  }}
+                >
+                  Save as new anyway
+                </button>
+                {onOpenExisting && (
+                  <button
+                    type="button"
+                    className="button-ghost"
+                    disabled={isSaving}
+                    onClick={() => onOpenExisting(primaryDup.id)}
+                  >
+                    Open existing
+                  </button>
+                )}
+              </div>
             </Callout>
           </div>
         )}
@@ -197,7 +344,7 @@ export function ReviewScreen({
             disabled={isSaving}
           >
             <RefreshIcon />
-            Retake / another image
+            {manualMode ? 'Cancel' : 'Retake / another image'}
           </button>
         </div>
       </form>
@@ -211,8 +358,8 @@ export function ReviewScreen({
 
       <p className="note">
         <span>
-          Saved in this browser on this device. Clearing site data, or opening
-          CardVault in a different browser, will not show these contacts.
+          Saved in this browser on this device. Export a backup occasionally from
+          Settings.
         </span>
       </p>
     </div>

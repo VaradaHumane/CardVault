@@ -12,9 +12,27 @@ import { asText } from './text'
  */
 
 const DB_NAME = 'cardvault'
-const DB_VERSION = 1
+const DB_VERSION = 2
 
 const CONTACT_STORE = 'contacts'
+
+/**
+ * Original card photos, keyed by the owning contact's id.
+ *
+ * A separate store rather than a field on the contact row, for three reasons:
+ *
+ * - Exports read whole contact records. An inline blob would make every VCF and
+ *   Excel export drag megabytes of JPEG through memory it does not need, since
+ *   neither format can carry an image anyway.
+ * - Field edits write the contact row. Keeping the photo out of the row means an
+ *   edit cannot accidentally overwrite or drop it.
+ * - It gives deletion somewhere to cascade to, so a deleted contact cannot leave
+ *   an orphaned photo occupying device storage forever.
+ *
+ * Keying by `contactId` also means one photo per contact, which is what the UI
+ * offers: replacing is a write over the same key.
+ */
+const IMAGE_STORE = 'contactImages'
 
 /** Bucket label for contacts that have no company, so an export never drops them. */
 /**
@@ -132,15 +150,30 @@ function openDatabase(): Promise<IDBDatabase> {
     request.onupgradeneeded = () => {
       const db = request.result
 
-      if (db.objectStoreNames.contains(CONTACT_STORE)) return
+      /*
+       * Both stores are created idempotently rather than being keyed off
+       * `oldVersion`, because an upgrade runs for every version step and a
+       * partially upgraded database from an interrupted earlier attempt must
+       * still end up complete. `contains` is the check that matters, not the
+       * version number.
+       *
+       * The contacts store is created here without touching any existing rows:
+       * an upgrade that only adds a store cannot lose contact data, so existing
+       * installs upgrade in place with their contacts intact.
+       */
+      if (!db.objectStoreNames.contains(CONTACT_STORE)) {
+        const store = db.createObjectStore(CONTACT_STORE, { keyPath: 'id' })
 
-      const store = db.createObjectStore(CONTACT_STORE, { keyPath: 'id' })
+        // Ordering and grouping indexes. Search runs in memory because
+        // IndexedDB cannot do substring matching on a useful index.
+        store.createIndex('createdAt', 'createdAt', { unique: false })
+        store.createIndex('updatedAt', 'updatedAt', { unique: false })
+        store.createIndex('company', 'fields.company', { unique: false })
+      }
 
-      // Ordering and grouping indexes. Search runs in memory because
-      // IndexedDB cannot do substring matching on a useful index.
-      store.createIndex('createdAt', 'createdAt', { unique: false })
-      store.createIndex('updatedAt', 'updatedAt', { unique: false })
-      store.createIndex('company', 'fields.company', { unique: false })
+      if (!db.objectStoreNames.contains(IMAGE_STORE)) {
+        db.createObjectStore(IMAGE_STORE, { keyPath: 'contactId' })
+      }
     }
 
     request.onsuccess = () => {
@@ -193,6 +226,7 @@ async function runTransaction<T>(
   operation: StorageOperation,
   mode: IDBTransactionMode,
   work: (store: IDBObjectStore) => IDBRequest<T>,
+  storeName: string = CONTACT_STORE,
 ): Promise<T> {
   const db = await openDatabase()
 
@@ -201,8 +235,8 @@ async function runTransaction<T>(
     let request: IDBRequest<T>
 
     try {
-      tx = db.transaction(CONTACT_STORE, mode)
-      request = work(tx.objectStore(CONTACT_STORE))
+      tx = db.transaction(storeName, mode)
+      request = work(tx.objectStore(storeName))
     } catch (cause) {
       reject(
         storageFailure(
@@ -260,17 +294,191 @@ function newestFirst(contacts: Contact[]): Contact[] {
   })
 }
 
+/** Shape of a stored photo row. */
+interface ContactImageRecord {
+  contactId: string
+  blob: Blob
+  /** ISO 8601, for diagnostics and for the detail screen's "saved on" copy. */
+  storedAt: string
+}
+
+/** Reads a stored photo row, ignoring anything that is not a usable blob. */
+function usableImage(value: unknown): ContactImageRecord | null {
+  if (typeof value !== 'object' || value === null) return null
+
+  const candidate = value as Partial<ContactImageRecord>
+
+  if (typeof candidate.contactId !== 'string') return null
+  if (typeof Blob === 'undefined' || !(candidate.blob instanceof Blob)) return null
+
+  return {
+    contactId: candidate.contactId,
+    blob: candidate.blob,
+    storedAt: typeof candidate.storedAt === 'string' ? candidate.storedAt : '',
+  }
+}
+
 /**
- * Inserts a new contact and returns the stored record.
+ * Inserts a new contact, and optionally its original photo, in one transaction.
  *
  * Uses `add` rather than `put`, so a repeated save can never quietly overwrite
  * an existing row. Callers also guard against double submits; if one slips
  * through it surfaces here instead of silently duplicating a person.
+ *
+ * The photo is written in the *same* transaction on purpose. Writing the contact
+ * first and the photo afterwards would leave a window where a quota error
+ * produces a saved contact that silently has no photo, and the user has no way
+ * to tell. One transaction means the pair either both land or neither does, so
+ * there is no partial state to report -- the save simply fails and says so.
  */
-export async function addContact(contact: Contact): Promise<Contact> {
-  await runTransaction('add', 'readwrite', (store) => store.add(contact))
+export async function addContact(
+  contact: Contact,
+  image?: Blob | null,
+): Promise<Contact> {
+  const db = await openDatabase()
+
+  await new Promise<void>((resolve, reject) => {
+    let tx: IDBTransaction
+
+    try {
+      tx = db.transaction(
+        image === undefined || image === null
+          ? [CONTACT_STORE]
+          : [CONTACT_STORE, IMAGE_STORE],
+        'readwrite',
+      )
+    } catch (cause) {
+      reject(
+        storageFailure(
+          'add',
+          'The contact could not be saved. The device may be out of space.',
+          cause,
+        ),
+      )
+      return
+    }
+
+    const store = tx.objectStore(CONTACT_STORE)
+
+    store.add(contact)
+
+    if (image !== undefined && image !== null) {
+      tx.objectStore(IMAGE_STORE).add({
+        contactId: contact.id,
+        blob: image,
+        storedAt: new Date().toISOString(),
+      } satisfies ContactImageRecord)
+    }
+
+    tx.oncomplete = () => resolve()
+    tx.onabort = () =>
+      reject(
+        storageFailure(
+          'add',
+          image === undefined || image === null
+            ? 'The contact could not be saved and was rolled back.'
+            : 'The contact and its photo were not saved, so neither was stored. The device may be out of space.',
+          tx.error,
+        ),
+      )
+    tx.onerror = () =>
+      reject(
+        storageFailure(
+          'add',
+          image === undefined || image === null
+            ? 'The contact could not be saved.'
+            : 'The contact and its photo could not be saved. The device may be out of space.',
+          tx.error,
+        ),
+      )
+  })
 
   return contact
+}
+
+/**
+ * The original card photo for a contact, or null when there is not one.
+ *
+ * Reads the image store explicitly. The default store for `runTransaction` is the
+ * contacts store, and querying that one instead would return no row at all, which
+ * is indistinguishable from a contact that genuinely has no photo.
+ */
+export async function getContactImage(contactId: string): Promise<Blob | null> {
+  const record = await runTransaction<unknown>(
+    'get',
+    'readonly',
+    (store) => store.get(contactId),
+    IMAGE_STORE,
+  )
+
+  return usableImage(record)?.blob ?? null
+}
+
+/**
+ * Replaces a contact's photo, or removes it when `blob` is null.
+ *
+ * Separate from `updateContact` on purpose: editing a text field must never touch
+ * the photo, and removing a photo must never require touching the contact row.
+ */
+export async function setContactImage(
+  contactId: string,
+  blob: Blob | null,
+): Promise<void> {
+  const db = await openDatabase()
+
+  return new Promise<void>((resolve, reject) => {
+    let tx: IDBTransaction
+
+    try {
+      tx = db.transaction(IMAGE_STORE, 'readwrite')
+    } catch (cause) {
+      reject(
+        storageFailure(
+          'update',
+          blob === null
+            ? 'The photo could not be removed. The device may be out of space.'
+            : 'The photo could not be saved. The device may be out of space.',
+          cause,
+        ),
+      )
+      return
+    }
+
+    const store = tx.objectStore(IMAGE_STORE)
+
+    if (blob === null) {
+      store.delete(contactId)
+    } else {
+      // `put` replaces, which is what "replace the photo" means.
+      store.put({
+        contactId,
+        blob,
+        storedAt: new Date().toISOString(),
+      } satisfies ContactImageRecord)
+    }
+
+    tx.oncomplete = () => resolve()
+    tx.onabort = () =>
+      reject(
+        storageFailure(
+          'update',
+          blob === null
+            ? 'The photo could not be removed and was rolled back.'
+            : 'The photo could not be saved and was rolled back.',
+          tx.error,
+        ),
+      )
+    tx.onerror = () =>
+      reject(
+        storageFailure(
+          'update',
+          blob === null
+            ? 'The photo could not be removed.'
+            : 'The photo could not be saved.',
+          tx.error,
+        ),
+      )
+  })
 }
 
 /** Every stored contact, newest first. */
@@ -299,6 +507,10 @@ export async function getContactById(id: string): Promise<Contact | null> {
  * record of what the card said and must survive an edit untouched. If the id no
  * longer exists the transaction aborts, so a stale edit screen cannot
  * resurrect a deleted contact.
+ *
+ * The transaction covers only the contacts store. The photo is a separate row
+ * keyed by the same id, so an edit has no way to reach it -- editing a name can
+ * never drop or overwrite the saved card image.
  */
 export async function updateContact(contact: Contact): Promise<Contact> {
   const now = new Date().toISOString()
@@ -334,7 +546,13 @@ export async function updateContact(contact: Contact): Promise<Contact> {
         return
       }
 
-      merged = { ...existing, fields: contact.fields, updatedAt: now }
+      merged = {
+        ...existing,
+        fields: contact.fields,
+        favorite: contact.favorite ?? existing.favorite ?? false,
+        tags: contact.tags ?? existing.tags ?? [],
+        updatedAt: now,
+      }
       store.put(merged)
     }
 
@@ -367,7 +585,17 @@ export async function updateContact(contact: Contact): Promise<Contact> {
   })
 }
 
-/** Removes a contact. Resolves to false when the id was already gone. */
+/**
+ * Removes a contact and its photo. Resolves to false when the id was already gone.
+ *
+ * Both stores are in one transaction so a contact can never be left behind
+ * without its photo. An orphaned photo is not visible anywhere in the UI but
+ * would still occupy device storage for as long as the install lives, and
+ * storage is the scarce resource on the phones this app targets.
+ *
+ * `delete` on a missing key is not an error in IndexedDB, so deleting a contact
+ * twice, or deleting a photo that was never there, both succeed quietly.
+ */
 export async function deleteContact(id: string): Promise<boolean> {
   const db = await openDatabase()
 
@@ -375,7 +603,7 @@ export async function deleteContact(id: string): Promise<boolean> {
     let tx: IDBTransaction
 
     try {
-      tx = db.transaction(CONTACT_STORE, 'readwrite')
+      tx = db.transaction([CONTACT_STORE, IMAGE_STORE], 'readwrite')
     } catch (cause) {
       reject(
         storageFailure(
@@ -394,6 +622,8 @@ export async function deleteContact(id: string): Promise<boolean> {
     read.onsuccess = () => {
       existed = isUsableContact(read.result)
       store.delete(id)
+
+      tx.objectStore(IMAGE_STORE).delete(id)
     }
 
     tx.oncomplete = () => resolve(existed)
@@ -443,6 +673,81 @@ export async function getContactsByIds(ids: string[]): Promise<Contact[]> {
 /** Stored contact count, without hydrating every record into the UI. */
 export async function getContactCount(): Promise<number> {
   return runTransaction('count', 'readonly', (store) => store.count())
+}
+
+/**
+ * Contact ids that have a saved card photo, without reading any photo bytes.
+ */
+export async function getContactImageIds(): Promise<string[]> {
+  const keys = await runTransaction<IDBValidKey[]>(
+    'list',
+    'readonly',
+    (store) => store.getAllKeys(),
+    IMAGE_STORE,
+  )
+
+  return keys.filter((key): key is string => typeof key === 'string')
+}
+
+/**
+ * Bulk-imports contacts (e.g. from a vault backup or vCard file), skipping ids
+ * that already exist so existing cards and photos are never overwritten.
+ */
+export async function importContacts(
+  contacts: Contact[],
+): Promise<{ added: number; skipped: number }> {
+  if (contacts.length === 0) return { added: 0, skipped: 0 }
+
+  const db = await openDatabase()
+
+  return new Promise((resolve, reject) => {
+    let tx: IDBTransaction
+
+    try {
+      tx = db.transaction(CONTACT_STORE, 'readwrite')
+    } catch (cause) {
+      reject(
+        storageFailure(
+          'add',
+          'The contacts could not be imported. The device may be out of space.',
+          cause,
+        ),
+      )
+      return
+    }
+
+    const store = tx.objectStore(CONTACT_STORE)
+    const keysReq = store.getAllKeys()
+    let added = 0
+    let skipped = 0
+
+    keysReq.onsuccess = () => {
+      const existingKeys = new Set(
+        keysReq.result.filter((k): k is string => typeof k === 'string'),
+      )
+
+      for (const candidate of contacts) {
+        if (!isUsableContact(candidate) || existingKeys.has(candidate.id)) {
+          skipped += 1
+          continue
+        }
+
+        existingKeys.add(candidate.id)
+        store.add(candidate)
+        added += 1
+      }
+    }
+
+    tx.oncomplete = () => resolve({ added, skipped })
+    tx.onabort = () =>
+      reject(
+        storageFailure('add', 'The import was rolled back.', tx.error),
+      )
+    tx.onerror = () =>
+      reject(
+        storageFailure('add', 'The contacts could not be imported.', tx.error),
+      )
+  })
 }
 
 export interface ContactCompanyGroup {

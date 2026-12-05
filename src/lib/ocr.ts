@@ -12,6 +12,12 @@
  */
 
 import { withBase } from './paths'
+import {
+  createEnhancedOcrCanvas,
+  detectCardPolarity,
+  type OcrEnhanceMode,
+} from './image'
+import type { OcrLanguageOption } from './ocrAssets'
 
 /**
  * Where the self-hosted engine lives, relative to the deployment base.
@@ -50,6 +56,8 @@ export interface OcrOutput {
   text: string
   /** Tesseract confidence, 0-100. Null when the engine did not report one. */
   confidence: number | null
+  /** Whether inverted polarity was used for a dark card. */
+  inverted?: boolean
 }
 
 export const OCR_LANGUAGE = 'eng'
@@ -108,6 +116,7 @@ function describeStatus(status: string): StatusDescriptor {
 }
 
 let workerPromise: Promise<Tesseract.Worker> | null = null
+let workerLanguage: OcrLanguageOption = 'eng'
 
 /**
  * The worker is created once and reused. Its logger is fixed at creation time,
@@ -115,15 +124,18 @@ let workerPromise: Promise<Tesseract.Worker> | null = null
  */
 let activeLogger: ((progress: OcrProgress) => void) | null = null
 
-async function createOcrWorker(): Promise<Tesseract.Worker> {
+async function createOcrWorker(language: OcrLanguageOption): Promise<Tesseract.Worker> {
   const worker = await Tesseract.createWorker(
-    OCR_LANGUAGE,
+    language,
     Tesseract.OEM.LSTM_ONLY,
     {
       // Self-hosted so a cached app can recognise text with no network at all.
       workerPath: OCR_WORKER_PATH,
       corePath: OCR_CORE_PATH,
       langPath: OCR_LANG_PATH,
+      // Worker script is same-origin; skipping the blob wrapper lets the
+      // service worker intercept it directly and avoids leaking a blob URL.
+      workerBlobURL: false,
       logger: (message: Tesseract.LoggerMessage) => {
         if (activeLogger === null) return
 
@@ -149,9 +161,14 @@ async function createOcrWorker(): Promise<Tesseract.Worker> {
   return worker
 }
 
-function getWorker(): Promise<Tesseract.Worker> {
+async function getWorker(language: OcrLanguageOption = 'eng'): Promise<Tesseract.Worker> {
+  if (workerPromise !== null && workerLanguage !== language) {
+    await shutdownOcr()
+  }
+
   if (workerPromise === null) {
-    workerPromise = createOcrWorker().catch((error: unknown) => {
+    workerLanguage = language
+    workerPromise = createOcrWorker(language).catch((error: unknown) => {
       // Let the next attempt retry from scratch.
       workerPromise = null
       throw error
@@ -221,8 +238,54 @@ export async function runOcr(
   image: HTMLCanvasElement,
   onProgress: (progress: OcrProgress) => void,
 ): Promise<OcrOutput> {
-  // Tesseract re-emits engine statuses as it initialises each WASM component,
-  // so raw progress jumps backwards. The bar must never do that.
+  return runSmartOcr(image, { enhanceMode: 'standard', language: 'eng' }, onProgress)
+}
+
+function scoreOcrCandidate(text: string, confidence: number | null): number {
+  const compact = text.replace(/\s+/g, '')
+  if (compact.length === 0) return -1
+
+  const conf = confidence ?? 30
+  const hasEmail = /@/.test(text) ? 20 : 0
+  const hasDigits = /\d{7,}/.test(text.replace(/[\s.-]/g, '')) ? 15 : 0
+  const readableWords = (text.match(/[\p{L}]{3,}/gu) ?? []).length
+  const wordBonus = Math.min(25, readableWords * 3)
+
+  return conf + hasEmail + hasDigits + wordBonus
+}
+
+async function recognizeWithMode(
+  worker: Tesseract.Worker,
+  canvas: HTMLCanvasElement,
+  psm: Tesseract.PSM,
+): Promise<{ text: string; confidence: number | null }> {
+  await worker.setParameters({
+    tessedit_pageseg_mode: psm,
+    user_defined_dpi: OCR_USER_DEFINED_DPI,
+    preserve_interword_spaces: OCR_PRESERVE_SPACES,
+  })
+  const result = await worker.recognize(canvas)
+  const confidence =
+    typeof result.data.confidence === 'number' &&
+    Number.isFinite(result.data.confidence)
+      ? result.data.confidence
+      : null
+
+  return { text: result.data.text ?? '', confidence }
+}
+
+/**
+ * Multi-pass OCR for real-world business cards:
+ * - Enhances contrast and strips paper tint / shadows.
+ * - Automatically detects dark/black cards and inverts them for Tesseract.
+ * - When auto mode sees low confidence or sparse text, retries inverted polarity
+ *   and sparse-text segmentation, returning whichever pass reads best.
+ */
+export async function runSmartOcr(
+  image: HTMLCanvasElement,
+  options: { enhanceMode?: OcrEnhanceMode; language?: OcrLanguageOption },
+  onProgress: (progress: OcrProgress) => void,
+): Promise<OcrOutput> {
   let highWaterMark = 0
 
   const report = (next: OcrProgress): void => {
@@ -235,19 +298,58 @@ export async function runOcr(
   }
 
   activeLogger = report
-
   report({ stage: 'preparing', progress: 0, label: 'Preparing the image' })
 
-  try {
-    const worker = await getWorker()
-    const result = await worker.recognize(image)
-    const confidence =
-      typeof result.data.confidence === 'number' &&
-      Number.isFinite(result.data.confidence)
-        ? result.data.confidence
-        : null
+  const enhanceMode = options.enhanceMode ?? 'auto'
+  const language = options.language ?? 'eng'
 
-    return { text: result.data.text ?? '', confidence }
+  try {
+    const worker = await getWorker(language)
+    const detectedDark =
+      enhanceMode === 'auto' && detectCardPolarity(image) === 'dark'
+    const primaryInvert = enhanceMode === 'invert' || detectedDark
+    const primaryCanvas = createEnhancedOcrCanvas(image, { invert: primaryInvert })
+    const primary = await recognizeWithMode(worker, primaryCanvas, OCR_PAGE_SEGMENTATION)
+
+    let best: OcrOutput = { ...primary, inverted: primaryInvert }
+    let bestScore = scoreOcrCandidate(primary.text, primary.confidence)
+
+    const looksWeak =
+      (primary.confidence ?? 0) < 55 || primary.text.replace(/\s+/g, '').length < 24
+
+    if (enhanceMode === 'auto' && looksWeak) {
+      report({
+        stage: 'recognizing',
+        progress: 0.85,
+        label: 'Checking alternate contrast for tricky card',
+      })
+
+      const altInvert = !primaryInvert
+      const altCanvas = createEnhancedOcrCanvas(image, { invert: altInvert })
+      const altPass = await recognizeWithMode(worker, altCanvas, OCR_PAGE_SEGMENTATION)
+      const altScore = scoreOcrCandidate(altPass.text, altPass.confidence)
+
+      if (altScore > bestScore + 5) {
+        best = { ...altPass, inverted: altInvert }
+        bestScore = altScore
+      }
+
+      if ((best.confidence ?? 0) < 55) {
+        const sparseCanvas = best.inverted ? altCanvas : primaryCanvas
+        const sparsePass = await recognizeWithMode(
+          worker,
+          sparseCanvas,
+          Tesseract.PSM.SPARSE_TEXT,
+        )
+        const sparseScore = scoreOcrCandidate(sparsePass.text, sparsePass.confidence)
+
+        if (sparseScore > bestScore + 5) {
+          best = { ...sparsePass, inverted: best.inverted }
+        }
+      }
+    }
+
+    return best
   } catch (error) {
     throw describeOcrFailure(error)
   } finally {

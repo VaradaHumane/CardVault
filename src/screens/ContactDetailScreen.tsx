@@ -1,22 +1,32 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Callout } from '../components/Callout'
+import { ContactPhoto } from '../components/ContactPhoto'
 import { FormField } from '../components/FormField'
 import {
   BuildingIcon,
   CheckIcon,
   ChevronLeftIcon,
   DownloadIcon,
+  GlobeIcon,
+  MailIcon,
+  MessageIcon,
   PencilIcon,
+  PhoneIcon,
   PinIcon,
+  StarIcon,
   TrashIcon,
 } from '../components/Icon'
+import { TagPicker } from '../components/TagPicker'
 import { formatDateTime, formatRelativeSave, toSingleLine } from '../lib/format'
 import { exportContactsToVcf } from '../lib/export/exportVcf'
 import { formatBytes } from '../lib/image'
+import { asText } from '../lib/text'
 import {
   CONTACT_FIELD_DEFS,
   CONTACT_FIELD_GROUPS,
   contactDisplayName,
+  contactDisplayRole,
+  contactInitials,
   hasBlockingIssue,
   validateContactFields,
 } from '../types/contact'
@@ -28,20 +38,26 @@ import type {
 } from '../types/contact'
 import './screens.css'
 import './ContactDetailScreen.css'
-import { asText } from '../lib/text'
 
 type ContactDetailScreenProps = {
-  /**
-   * Whether this screen is the one currently on show. Screens stay mounted so
-   * an in-progress scan survives a tab change, so the heading has to be
-   * re-focused every time the panel becomes visible again.
-   */
   active?: boolean
-
   contact: Contact
   onBack: () => void
-  onSave: (fields: ContactFields) => Promise<string | null>
+  onSave: (
+    fields: ContactFields,
+    meta?: { favorite?: boolean; tags?: string[] },
+  ) => Promise<string | null>
+  onToggleFavorite?: () => void
   onDelete: () => Promise<string | null>
+  onLoadPhoto: (contactId: string) => Promise<Blob | null>
+  onSetPhoto: (contactId: string, blob: Blob | null) => Promise<string | null>
+}
+
+function buildWhatsAppDigits(rawPhone: string): string | null {
+  const digits = rawPhone.replace(/\D/g, '')
+  if (digits.length === 10) return `91${digits}`
+  if (digits.length >= 11 && digits.length <= 15) return digits
+  return null
 }
 
 export function ContactDetailScreen({
@@ -49,29 +65,20 @@ export function ContactDetailScreen({
   contact,
   onBack,
   onSave,
+  onToggleFavorite,
   onDelete,
+  onLoadPhoto,
+  onSetPhoto,
 }: ContactDetailScreenProps) {
-  /**
-   * Modal-ish screen state. Remounting the component on `contact.id` is what
-   * resets it, which App already guarantees via `key`, so no reset effect is
-   * needed here.
-   */
   const [isEditing, setIsEditing] = useState(false)
   const [confirmingDelete, setConfirmingDelete] = useState(false)
   const [actionError, setActionError] = useState<string | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
   const [isBusy, setIsBusy] = useState(false)
-
-  /**
-   * vCard export status.
-   *
-   * Kept apart from `notice` and `actionError` so a download confirmation can
-   * never be mistaken for an unsaved edit, and so an edit failure does not
-   * read as an export failure.
-   */
-  const [vcfStatus, setVcfStatus] = useState<{ kind: 'success' | 'error'; message: string } | null>(
-    null,
-  )
+  const [vcfStatus, setVcfStatus] = useState<{
+    kind: 'success' | 'error'
+    message: string
+  } | null>(null)
 
   const headingRef = useRef<HTMLHeadingElement>(null)
   const editButtonRef = useRef<HTMLButtonElement>(null)
@@ -79,14 +86,6 @@ export function ContactDetailScreen({
   const cancelDeleteRef = useRef<HTMLButtonElement>(null)
   const wasEditing = useRef(false)
 
-  /**
-   * Keeps focus in a sensible place across every state change on this screen.
-   *
-   * Each of these transitions unmounts the control that was activated, so focus
-   * would otherwise land back on `<body>` and the next Tab press would restart
-   * from the top of the document. When the editor closes -- by saving or by
-   * cancelling -- focus returns to the Edit button that opened it.
-   */
   useEffect(() => {
     if (isEditing) {
       headingRef.current?.focus()
@@ -101,15 +100,6 @@ export function ContactDetailScreen({
     if (active) headingRef.current?.focus()
   }, [active])
 
-  /**
-   * Opens the delete confirmation.
-   *
-   * The Delete button is replaced by the confirmation rather than hidden, so
-   * focusing Cancel on the next frame is what stops focus falling to `<body>`
-   * and sending the next Tab press back to the top of the page. The effect is
-   * used rather than focusing inline because the confirmation is not in the DOM
-   * yet at the point of the click.
-   */
   const openDeleteConfirm = useCallback(() => {
     setActionError(null)
     setConfirmingDelete(true)
@@ -121,7 +111,6 @@ export function ContactDetailScreen({
     deleteButtonRef.current?.focus()
   }, [])
 
-  // Escape must always be able to back out of a destructive confirmation.
   useEffect(() => {
     if (!confirmingDelete) return
 
@@ -143,6 +132,26 @@ export function ContactDetailScreen({
 
   const name = contactDisplayName(contact.fields)
   const title = name === '' ? 'Unnamed contact' : name
+  const role = contactDisplayRole(contact.fields)
+  const company = asText(contact.fields.company).trim()
+  const subtitle = [role, company !== '' && company !== name ? company : '']
+    .filter(Boolean)
+    .join(' · ')
+  const initials = contactInitials(contact.fields)
+  const isFav = contact.favorite === true
+  const tags = contact.tags ?? []
+
+  const phone = asText(contact.fields.phone).trim()
+  const telHref = phone !== '' ? `tel:${phone.replace(/[^\d+]/g, '')}` : null
+  const waDigits = phone !== '' ? buildWhatsAppDigits(phone) : null
+  const email = asText(contact.fields.email).trim()
+  const website = asText(contact.fields.website).trim()
+  const websiteHref =
+    website !== ''
+      ? /^[a-z][a-z0-9+.-]*:/i.test(website)
+        ? website
+        : `https://${website}`
+      : null
 
   const groupedFields = useMemo(
     () =>
@@ -158,11 +167,14 @@ export function ContactDetailScreen({
 
   const rawText = contact.ocr.rawText.trim()
 
-  const handleSave = async (fields: ContactFields) => {
+  const handleSave = async (
+    fields: ContactFields,
+    meta: { favorite: boolean; tags: string[] },
+  ) => {
     setIsBusy(true)
     setActionError(null)
 
-    const error = await onSave(fields)
+    const error = await onSave(fields, meta)
 
     setIsBusy(false)
 
@@ -187,24 +199,17 @@ export function ContactDetailScreen({
       setActionError(error)
       return
     }
-
-    // A successful delete navigates away, so there is nothing left to reset.
   }
 
-  /**
-   * Downloads this contact as a vCard file.
-   *
-   * Generation is local and synchronous, so this cannot leave the screen
-   * half-finished; it still routes through the same error handling as the other
-   * actions in case a future change makes it fail.
-   */
-  // Async because the delivery outcome is awaited: the share sheet has to settle
-  // before the message can say whether a file was actually saved.
   const handleVcfExport = async () => {
     setVcfStatus(null)
 
     try {
-      const result = await exportContactsToVcf({ contacts: [contact], scope: 'all', label: name })
+      const result = await exportContactsToVcf({
+        contacts: [contact],
+        scope: 'all',
+        label: name,
+      })
 
       setVcfStatus({
         kind: 'success',
@@ -212,7 +217,7 @@ export function ContactDetailScreen({
           result.delivery === 'cancelled'
             ? 'Export cancelled, so nothing was saved. Select export again to try once more.'
             : result.delivery === 'shared'
-              ? `Shared as ${result.fileName}. Save it to Files or another app to keep it.`
+              ? `Shared as ${result.fileName}. Choose Contacts or Save to Files.`
               : `${result.fileName} downloaded.`,
       })
     } catch (error) {
@@ -238,11 +243,92 @@ export function ContactDetailScreen({
         All contacts
       </button>
 
-      <header>
-        <h1 className="screen__heading" ref={headingRef} tabIndex={-1}>
-          {title}
-        </h1>
-        <p className="screen__lede">{formatRelativeSave(contact.createdAt, contact.updatedAt)}</p>
+      <header className="panel detail-hero">
+        <div className="detail-hero__top">
+          <span className="detail-hero__avatar" aria-hidden="true">
+            {initials}
+          </span>
+          <div className="detail-hero__info">
+            <h1 className="screen__heading" ref={headingRef} tabIndex={-1}>
+              {title}
+            </h1>
+            {subtitle !== '' && <p className="detail-hero__subtitle">{subtitle}</p>}
+            <p className="screen__lede">
+              {formatRelativeSave(contact.createdAt, contact.updatedAt)}
+            </p>
+          </div>
+          {onToggleFavorite && (
+            <button
+              type="button"
+              className={`detail-hero__star ${
+                isFav ? 'detail-hero__star--active' : ''
+              }`}
+              onClick={onToggleFavorite}
+              aria-label={isFav ? `Unstar ${title}` : `Star ${title}`}
+              aria-pressed={isFav}
+            >
+              <StarIcon filled={isFav} />
+            </button>
+          )}
+        </div>
+
+        {tags.length > 0 && (
+          <div className="detail-hero__tags">
+            {tags.map((tag) => (
+              <span key={tag} className="contact-tag-pill">
+                {tag}
+              </span>
+            ))}
+          </div>
+        )}
+
+        {!isEditing && (
+          <div className="detail-quick-bar">
+            {telHref !== null && (
+              <a className="quick-pill quick-pill--primary" href={telHref}>
+                <PhoneIcon className="button__icon" />
+                Call
+              </a>
+            )}
+            {waDigits !== null && (
+              <a
+                className="quick-pill"
+                href={`https://wa.me/${waDigits}`}
+                target="_blank"
+                rel="noreferrer noopener"
+              >
+                <MessageIcon className="button__icon" />
+                WhatsApp
+              </a>
+            )}
+            {email !== '' && (
+              <a className="quick-pill" href={`mailto:${email}`}>
+                <MailIcon className="button__icon" />
+                Email
+              </a>
+            )}
+            {websiteHref !== null && (
+              <a
+                className="quick-pill"
+                href={websiteHref}
+                target="_blank"
+                rel="noreferrer noopener"
+              >
+                <GlobeIcon className="button__icon" />
+                Website
+              </a>
+            )}
+            <button
+              type="button"
+              className="quick-pill"
+              onClick={handleVcfExport}
+              disabled={isBusy}
+            >
+              <DownloadIcon className="button__icon" />
+              Save to Contacts
+            </button>
+          </div>
+        )}
       </header>
 
       {actionError !== null && (
@@ -266,12 +352,6 @@ export function ContactDetailScreen({
           live
         >
           <p>{vcfStatus.message}</p>
-          {vcfStatus.kind === 'success' && (
-            <p>
-              Open the file to add this contact to your address book. On iOS, open
-              the file from <em>Files</em>.
-            </p>
-          )}
         </Callout>
       )}
 
@@ -297,11 +377,12 @@ export function ContactDetailScreen({
             </Callout>
           ) : (
             groupedFields.map(({ group, defs }) => (
-              <section className="panel" key={group.id} aria-labelledby={`detail-${group.id}`}>
-                <h2
-                  className="section-title"
-                  id={`detail-${group.id}`}
-                >
+              <section
+                className="panel"
+                key={group.id}
+                aria-labelledby={`detail-${group.id}`}
+              >
+                <h2 className="section-title" id={`detail-${group.id}`}>
                   {group.title}
                 </h2>
 
@@ -329,6 +410,14 @@ export function ContactDetailScreen({
               </section>
             ))
           )}
+
+          <ContactPhoto
+            key={contact.id}
+            contactId={contact.id}
+            contactName={contactDisplayName(contact.fields)}
+            loadPhoto={onLoadPhoto}
+            onSetPhoto={onSetPhoto}
+          />
 
           {rawText !== '' && (
             <details className="raw-text">
@@ -407,12 +496,6 @@ export function ContactDetailScreen({
             </button>
 
             {confirmingDelete ? (
-              /*
-               * An inline confirmation, not a modal: nothing is obscured and the
-               * rest of the page stays reachable. `role="group"` is deliberate
-               * -- `alertdialog` promises modality, focus containment and an
-               * inert background, none of which this provides.
-               */
               <div
                 className="confirm"
                 role="group"
@@ -471,10 +554,6 @@ function fieldIcon(def: ContactFieldDef) {
   return null
 }
 
-/**
- * Renders a field value with the right affordance: real `mailto:`/`tel:` links
- * and a readable web address, plain text otherwise.
- */
 function FieldValue({ def, value }: { def: ContactFieldDef; value: string }) {
   const text = value.trim()
 
@@ -518,17 +597,16 @@ type ContactEditorProps = {
   contact: Contact
   isBusy: boolean
   onCancel: () => void
-  onSave: (fields: ContactFields) => Promise<void>
+  onSave: (
+    fields: ContactFields,
+    meta: { favorite: boolean; tags: string[] },
+  ) => Promise<void>
 }
 
-/**
- * Editor for a saved contact.
- *
- * Remounted on `updatedAt` so a stored change re-seeds the form instead of
- * leaving stale input behind.
- */
 function ContactEditor({ contact, isBusy, onCancel, onSave }: ContactEditorProps) {
   const [fields, setFields] = useState<ContactFields>(contact.fields)
+  const [favorite, setFavorite] = useState(contact.favorite === true)
+  const [tags, setTags] = useState<string[]>(contact.tags ?? [])
   const [submitted, setSubmitted] = useState(false)
 
   const issues = useMemo(() => validateContactFields(fields), [fields])
@@ -561,14 +639,12 @@ function ContactEditor({ contact, isBusy, onCancel, onSave }: ContactEditorProps
     event.preventDefault()
     setSubmitted(true)
 
-    // `noValidate` removes the browser's own jump-to-first-error, so the summary
-    // takes that job instead. It is focused rather than merely rendered.
     if (blocked) {
       queueMicrotask(() => summaryRef.current?.focus())
       return
     }
 
-    void onSave(fields)
+    void onSave(fields, { favorite, tags })
   }
 
   return (
@@ -580,9 +656,20 @@ function ContactEditor({ contact, isBusy, onCancel, onSave }: ContactEditorProps
     >
       <h2 className="section-title">Edit details</h2>
       <p className="section-note">
-        The recognised text and the original card image details are kept as they
-        were.
+        The recognised text and the original card image are preserved.
       </p>
+
+      <div className="review-quick-options">
+        <button
+          type="button"
+          className={`star-toggle ${favorite ? 'star-toggle--active' : ''}`}
+          aria-pressed={favorite}
+          onClick={() => setFavorite((f) => !f)}
+        >
+          <StarIcon className="button__icon" filled={favorite} />
+          {favorite ? 'Starred contact' : 'Star contact'}
+        </button>
+      </div>
 
       {CONTACT_FIELD_GROUPS.map((group) => {
         const defs = CONTACT_FIELD_DEFS.filter((def) => def.group === group.id)
@@ -608,6 +695,11 @@ function ContactEditor({ contact, isBusy, onCancel, onSave }: ContactEditorProps
           </fieldset>
         )
       })}
+
+      <fieldset className="review-group">
+        <legend className="review-group__legend">Tags</legend>
+        <TagPicker tags={tags} onChange={setTags} />
+      </fieldset>
 
       {submitted && blocked && (
         <div ref={summaryRef} tabIndex={-1}>

@@ -4,10 +4,14 @@ import {
   deleteContact as deleteContactFromDb,
   getAllContacts,
   getContactCount,
+  getContactImage as getContactImageFromDb,
+  getContactImageIds,
   getContactsByIds,
   groupContactsByCompany,
+  importContacts as importContactsIntoDb,
   isIndexedDbAvailable,
   isStorageError,
+  setContactImage as setContactImageInDb,
   updateContact as updateContactInDb,
 } from '../lib/db'
 import type { ContactCompanyGroup } from '../lib/db'
@@ -34,10 +38,36 @@ export interface UseContactsResult {
   count: number
   /** Count reported by `getContactCount`, i.e. straight from storage. */
   storedCount: number
+  /** Ids of contacts that currently have a stored card photo. */
+  photoContactIds: ReadonlySet<string>
   getContact: (id: string | null) => Contact | null
-  addContact: (contact: Contact) => Promise<StorageResult<Contact>>
+  /**
+   * Saves a contact, with its original photo when one is supplied.
+   *
+   * The photo is optional so a contact can be saved without one. When a photo is
+   * supplied it is written in the same transaction as the contact, so a failure
+   * cannot leave a contact that claims to have an image it does not have.
+   */
+  addContact: (
+    contact: Contact,
+    image?: Blob | null,
+  ) => Promise<StorageResult<Contact>>
   updateContact: (contact: Contact) => Promise<StorageResult<Contact>>
+  toggleFavorite: (id: string) => Promise<StorageResult<Contact>>
   deleteContact: (id: string) => Promise<StorageResult<boolean>>
+  importContacts: (
+    contacts: Contact[],
+  ) => Promise<StorageResult<{ added: number; skipped: number }>>
+  /**
+   * The contact's original photo, or null when there is not one.
+   *
+   * Rejects on a storage failure so the caller can distinguish "this contact has
+   * no photo" from "the photo could not be read". Those need different messages:
+   * one is normal, the other is a fault worth showing.
+   */
+  getContactImage: (id: string) => Promise<Blob | null>
+  /** Replaces a contact's photo, or removes it when `blob` is null. */
+  setContactImage: (id: string, blob: Blob | null) => Promise<StorageResult<null>>
   /** Re-reads the whole vault. Used for retry and for storage errors. */
   reload: () => Promise<void>
   /** Id-ordered contacts for a future "export selected". */
@@ -76,6 +106,9 @@ export function useContacts(): UseContactsResult {
   const [error, setError] = useState<string | null>(null)
   const [storageAvailable, setStorageAvailable] = useState(true)
   const [storedCount, setStoredCount] = useState(0)
+  const [photoContactIds, setPhotoContactIds] = useState<ReadonlySet<string>>(
+    () => new Set(),
+  )
 
   /**
    * Bumped by every write. A load that started before a write must not replace
@@ -95,6 +128,14 @@ export function useContacts(): UseContactsResult {
     }
   }, [])
 
+  const refreshPhotoIds = useCallback(async () => {
+    try {
+      setPhotoContactIds(new Set(await getContactImageIds()))
+    } catch {
+      // Non-fatal: the list renders fine without photo badges.
+    }
+  }, [])
+
   const load = useCallback(async () => {
     const writeVersionAtStart = writeVersionRef.current
 
@@ -110,6 +151,7 @@ export function useContacts(): UseContactsResult {
       setError(null)
       setStorageAvailable(true)
       void refreshStoredCount()
+      void refreshPhotoIds()
     } catch (cause) {
       if (writeVersionRef.current !== writeVersionAtStart) return
 
@@ -117,7 +159,7 @@ export function useContacts(): UseContactsResult {
       setStatus('error')
       setError(describe(cause))
     }
-  }, [refreshStoredCount])
+  }, [refreshPhotoIds, refreshStoredCount])
 
 
 
@@ -151,9 +193,9 @@ export function useContacts(): UseContactsResult {
   )
 
   const addContact = useCallback(
-    (contact: Contact) =>
+    (contact: Contact, image?: Blob | null) =>
       runExclusive(contact.id, async () => {
-        const saved = await addContactToDb(contact)
+        const saved = await addContactToDb(contact, image)
 
         writeVersionRef.current += 1
 
@@ -164,6 +206,14 @@ export function useContacts(): UseContactsResult {
 
           return newestFirst([saved, ...without])
         })
+
+        if (image !== undefined && image !== null) {
+          setPhotoContactIds((current) => {
+            const next = new Set(current)
+            next.add(saved.id)
+            return next
+          })
+        }
 
         void refreshStoredCount()
 
@@ -198,12 +248,43 @@ export function useContacts(): UseContactsResult {
         writeVersionRef.current += 1
 
         setContacts((current) => current.filter((item) => item.id !== id))
+        setPhotoContactIds((current) => {
+          if (!current.has(id)) return current
+          const next = new Set(current)
+          next.delete(id)
+          return next
+        })
 
         void refreshStoredCount()
 
         return removed
       }),
     [refreshStoredCount, runExclusive],
+  )
+
+  /*
+   * Photo writes bypass `runExclusive`'s per-contact queue on purpose: replacing
+   * a photo does not touch the contact row, so it cannot race a field edit, and
+   * queuing it behind one would make the two controls feel coupled. Failures
+   * still travel as values so the screen can report them honestly.
+   */
+  const setContactImage = useCallback(
+    async (id: string, blob: Blob | null): Promise<StorageResult<null>> => {
+      try {
+        await setContactImageInDb(id, blob)
+        setPhotoContactIds((current) => {
+          const next = new Set(current)
+          if (blob === null) next.delete(id)
+          else next.add(id)
+          return next
+        })
+
+        return { ok: true, value: null }
+      } catch (cause) {
+        return { ok: false, error: describe(cause) }
+      }
+    },
+    [],
   )
 
   const getSelectedContacts = useCallback(
@@ -232,6 +313,40 @@ export function useContacts(): UseContactsResult {
     [contacts],
   )
 
+  const toggleFavorite = useCallback(
+    (id: string) => {
+      const existing = contacts.find((item) => item.id === id)
+      if (!existing) {
+        return Promise.resolve({
+          ok: false,
+          error: 'This contact no longer exists.',
+        } satisfies StorageResult<Contact>)
+      }
+
+      return updateContact({
+        ...existing,
+        favorite: !(existing.favorite === true),
+      })
+    },
+    [contacts, updateContact],
+  )
+
+  const importContacts = useCallback(
+    async (
+      records: Contact[],
+    ): Promise<StorageResult<{ added: number; skipped: number }>> => {
+      try {
+        const result = await importContactsIntoDb(records)
+        writeVersionRef.current += 1
+        await load()
+        return { ok: true, value: result }
+      } catch (cause) {
+        return { ok: false, error: describe(cause) }
+      }
+    },
+    [load],
+  )
+
   const getContact = useCallback(
     (id: string | null) => (id === null ? null : (byId.get(id) ?? null)),
     [byId],
@@ -244,10 +359,15 @@ export function useContacts(): UseContactsResult {
     storageAvailable,
     count: contacts.length,
     storedCount,
+    photoContactIds,
     getContact,
     addContact,
     updateContact,
+    toggleFavorite,
     deleteContact,
+    importContacts,
+    getContactImage: getContactImageFromDb,
+    setContactImage,
     reload: load,
     getSelectedContacts,
     getGroupedByCompany,

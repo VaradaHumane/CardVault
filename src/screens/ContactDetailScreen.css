@@ -1,4 +1,107 @@
-/* Contact details: read view, edit form and delete confirmation. */
+/* Contact details: hero header, quick actions, read view, edit form, photo. */
+
+.detail-hero {
+  display: flex;
+  flex-direction: column;
+  gap: 0.875rem;
+}
+
+.detail-hero__top {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.875rem;
+}
+
+.detail-hero__avatar {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 3.25rem;
+  height: 3.25rem;
+  border-radius: var(--radius-pill);
+  background: var(--accent-tint);
+  border: 1px solid var(--accent-border);
+  color: var(--accent-strong);
+  font-size: 1.0625rem;
+  font-weight: 700;
+}
+
+.detail-hero__info {
+  flex: 1;
+  min-width: 0;
+}
+
+.detail-hero__subtitle {
+  margin-top: 0.125rem;
+  font-size: 0.9375rem;
+  font-weight: 500;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+.detail-hero__star {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 2.75rem;
+  height: 2.75rem;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-pill);
+  background: var(--surface);
+  color: var(--text-muted);
+  cursor: pointer;
+}
+
+.detail-hero__star--active {
+  border-color: var(--star-color);
+  background: var(--warning-bg);
+  color: var(--star-color);
+}
+
+.detail-hero__tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.375rem;
+}
+
+.detail-quick-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}
+
+.quick-pill {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.375rem;
+  min-height: 2.5rem;
+  padding: 0.375rem 0.875rem;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-pill);
+  background: var(--surface);
+  color: var(--text);
+  font-size: 0.875rem;
+  font-weight: 600;
+  text-decoration: none;
+  cursor: pointer;
+}
+
+.quick-pill:hover:not(:disabled) {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.quick-pill--primary {
+  border-color: var(--accent);
+  background: var(--accent);
+  color: var(--accent-contrast);
+}
+
+.quick-pill--primary:hover {
+  background: var(--accent-strong);
+  color: var(--accent-contrast);
+}
 
 .back-link {
   display: inline-flex;
@@ -135,61 +238,6 @@
   font-size: 0.875rem;
 }
 
-/* Delete confirmation sits inline so the choice is unmissable on mobile. */
-.confirm {
-  display: flex;
-  flex-direction: column;
-  gap: 0.375rem;
-  padding: 1rem;
-  border: 1px solid var(--error-border);
-  border-radius: var(--radius-md);
-  background: var(--error-bg);
-}
-
-.confirm__title {
-  font-size: 0.9375rem;
-  font-weight: 600;
-  color: var(--error-text);
-}
-
-.confirm__body {
-  color: var(--text);
-  font-size: 0.875rem;
-}
-
-.confirm__actions {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 0.625rem;
-  margin-top: 0.5rem;
-}
-
-.button-danger {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 0.5rem;
-  min-height: 2.75rem;
-  padding: 0.625rem 1rem;
-  border: 0;
-  border-radius: var(--radius-md);
-  background: var(--error-text);
-  color: #ffffff;
-  font-size: 0.9375rem;
-  font-weight: 600;
-  cursor: pointer;
-  transition: background-color 0.15s ease-in-out;
-}
-
-.button-danger:hover:not(:disabled) {
-  background: #86341f;
-}
-
-.button-danger:disabled {
-  cursor: not-allowed;
-  opacity: 0.6;
-}
-
 @media (min-width: 40rem) {
   .detail-fields__row {
     flex-direction: row;
@@ -218,4 +266,180 @@
   .confirm {
     flex: 1;
   }
+}
+
+/*
+ * Stored card photo.
+ *
+ * The frame is a real button rather than a bare image because tapping a photo is
+ * the obvious way to ask for a bigger version, and on a card-sized image there is
+ * no other affordance for it.
+ */
+.photo {
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+  padding: 1rem;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  background: var(--surface);
+}
+
+.photo__heading {
+  margin: 0;
+  font-size: 1rem;
+  font-weight: 600;
+}
+
+.photo__frame {
+  position: relative;
+  display: block;
+  width: 100%;
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--surface-sunken);
+  cursor: zoom-in;
+  overflow: hidden;
+}
+
+.photo__frame:focus-visible {
+  outline: 3px solid var(--accent);
+  outline-offset: 2px;
+}
+
+/*
+ * Bounded height with `object-fit: contain` so a tall or wide card is shown whole
+ * rather than cropped. The detail screen is a reading surface; a cropped card
+ * would hide the very text the photo exists to preserve.
+ */
+.photo__image {
+  display: block;
+  width: 100%;
+  max-height: 20rem;
+  object-fit: contain;
+  background: var(--surface-sunken);
+}
+
+.photo__zoom-hint {
+  position: absolute;
+  right: 0.5rem;
+  bottom: 0.5rem;
+  padding: 0.25rem 0.625rem;
+  border-radius: var(--radius-pill);
+  background: rgba(36, 31, 24, 0.78);
+  color: var(--accent-contrast);
+  font-size: 0.75rem;
+  font-weight: 500;
+}
+
+.photo__meta,
+.photo__hint,
+.photo__notice,
+.photo__error {
+  margin: 0;
+  font-size: 0.875rem;
+}
+
+.photo__meta,
+.photo__hint {
+  color: var(--text-muted);
+}
+
+.photo__notice {
+  color: var(--accent-strong);
+}
+
+.photo__error {
+  padding: 0.625rem 0.75rem;
+  border: 1px solid var(--error-border);
+  border-radius: var(--radius-md);
+  background: var(--error-bg);
+  color: var(--error-text);
+}
+
+.photo__actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.photo__confirm {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.photo__confirm-text {
+  font-size: 0.9375rem;
+  font-weight: 500;
+}
+
+/*
+ * Visually hidden but still focusable and announced: the file input is driven by
+ * the "Add photo" button, and hiding it with `display: none` would leave the
+ * button with no accessible relationship to what it picks.
+ */
+.photo__input {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+/*
+ * Full-size view. The native dialog handles the focus trap, Escape, and an inert
+ * background, so this only has to lay the image out.
+ */
+.photo__dialog {
+  max-width: min(100vw - 2rem, 60rem);
+  max-height: 100vh;
+  padding: 1rem;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-lg);
+  background: var(--surface);
+  color: var(--text);
+}
+
+.photo__dialog::backdrop {
+  background: rgba(36, 31, 24, 0.72);
+}
+
+.photo__figure {
+  margin: 0 0 0.75rem;
+}
+
+.photo__image--full {
+  max-height: calc(100vh - 10rem);
+  border-radius: var(--radius-md);
+}
+
+.photo__caption {
+  margin-top: 0.5rem;
+  color: var(--text-muted);
+  font-size: 0.875rem;
+  text-align: center;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .photo__frame {
+    transition: border-color 0.15s ease-in-out;
+  }
+
+  .photo__frame:hover {
+    border-color: var(--accent);
+  }
+}
+
+.photo__loading {
+  margin: 0;
+  color: var(--text-muted);
+  font-size: 0.875rem;
 }

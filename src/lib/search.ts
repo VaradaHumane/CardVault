@@ -15,9 +15,14 @@ export const SEARCHABLE_KEYS = [
   'firstName',
   'lastName',
   'company',
+  'designation',
+  'department',
   'email',
   'phone',
   'alternatePhone',
+  'city',
+  'state',
+  'notes',
 ] as const satisfies readonly (keyof ContactFields)[]
 
 /** Normalises a query for comparison: trimmed and lower-cased. */
@@ -44,8 +49,10 @@ export function matchesContactSearch(contact: Contact, query: string): boolean {
 
   if (terms.length === 0) return true
 
-  return terms.every((term) =>
-    SEARCHABLE_KEYS.some((key) => matches(contact.fields[key], term)),
+  return terms.every(
+    (term) =>
+      SEARCHABLE_KEYS.some((key) => matches(contact.fields[key] ?? '', term)) ||
+      (contact.tags ?? []).some((tag) => matches(tag, term)),
   )
 }
 

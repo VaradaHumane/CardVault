@@ -25,6 +25,7 @@ const files = [
   ['tesseract.js-core/tesseract-core-relaxedsimd-lstm.wasm.js', 'tesseract-core-relaxedsimd-lstm.wasm.js'],
   ['tesseract.js-core/tesseract-core-simd-lstm.wasm.js', 'tesseract-core-simd-lstm.wasm.js'],
   ['tesseract.js-core/tesseract-core-lstm.wasm.js', 'tesseract-core-lstm.wasm.js'],
+  ['@tesseract.js-data/hin/4.0.0_best_int/hin.traineddata.gz', 'hin.traineddata.gz'],
 ]
 
 mkdirSync(out, { recursive: true })

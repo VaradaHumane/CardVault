@@ -43,6 +43,79 @@ export function assertTrue(condition: boolean, name: string, detail = ''): void 
   assert(condition, name, detail)
 }
 
+export function assertFalse(condition: boolean, name: string, detail = ''): void {
+  assert(!condition, name, detail === '' ? 'expected false' : detail)
+}
+
+/** Passes when the value is neither `null` nor `undefined`. */
+export function assertPresent<T>(value: T, name: string): void {
+  assert(value !== null && value !== undefined, name, 'expected a value')
+}
+
+/** Structural equality, good enough for the plain objects and arrays used here. */
+export function assertDeepEqual(
+  actual: unknown,
+  expected: unknown,
+  name: string,
+): void {
+  assert(
+    JSON.stringify(actual) === JSON.stringify(expected),
+    name,
+    `expected ${JSON.stringify(expected)}, got ${JSON.stringify(actual)}`,
+  )
+}
+
+export function assertIncludes(
+  haystack: string,
+  needle: string,
+  name: string,
+): void {
+  assert(
+    haystack.includes(needle),
+    name,
+    `expected to find ${JSON.stringify(needle)} in ${JSON.stringify(haystack)}`,
+  )
+}
+
+export function assertAtLeast(
+  actual: number,
+  minimum: number,
+  name: string,
+): void {
+  assert(actual >= minimum, name, `expected at least ${minimum}, got ${actual}`)
+}
+
+/** Lets pending promise callbacks and a re-render settle before asserting. */
+export async function flush(times = 1): Promise<void> {
+  for (let index = 0; index < times; index += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 0))
+  }
+}
+
+/**
+ * Polls until `condition` holds.
+ *
+ * Storage writes and React renders both settle across several microtasks and
+ * sometimes a task, so a single `flush` is not enough to observe the result of
+ * an async action. Polling is bounded so a real failure reports instead of
+ * hanging the suite until the runner's timeout.
+ */
+export async function waitFor(
+  condition: () => boolean | Promise<boolean>,
+  name: string,
+  timeoutMs = 5000,
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs
+
+  while (Date.now() < deadline) {
+    if (await condition()) return
+
+    await new Promise((resolve) => setTimeout(resolve, 20))
+  }
+
+  failures.push(`${name} (timed out after ${timeoutMs}ms)`)
+}
+
 export async function run(
   name: string,
   body: () => Promise<void> | void,

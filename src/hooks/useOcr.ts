@@ -1,6 +1,8 @@
 import { useCallback, useRef, useState } from 'react'
-import { runOcr } from '../lib/ocr'
+import { runSmartOcr } from '../lib/ocr'
 import type { OcrOutput, OcrProgress } from '../lib/ocr'
+import type { OcrEnhanceMode } from '../lib/image'
+import type { OcrLanguageOption } from '../lib/ocrAssets'
 
 export type OcrStatus = 'idle' | 'running' | 'done' | 'error'
 
@@ -9,7 +11,10 @@ export interface UseOcrResult {
   progress: OcrProgress | null
   output: OcrOutput | null
   error: string | null
-  start: (image: HTMLCanvasElement) => Promise<OcrOutput | null>
+  start: (
+    image: HTMLCanvasElement,
+    options?: { enhanceMode?: OcrEnhanceMode; language?: OcrLanguageOption },
+  ) => Promise<OcrOutput | null>
   reset: () => void
 }
 
@@ -34,7 +39,10 @@ export function useOcr(): UseOcrResult {
   const runIdRef = useRef(0)
 
   const start = useCallback(
-    async (image: HTMLCanvasElement): Promise<OcrOutput | null> => {
+    async (
+      image: HTMLCanvasElement,
+      options: { enhanceMode?: OcrEnhanceMode; language?: OcrLanguageOption } = {},
+    ): Promise<OcrOutput | null> => {
       runIdRef.current += 1
       const runId = runIdRef.current
 
@@ -44,7 +52,7 @@ export function useOcr(): UseOcrResult {
       setError(null)
 
       try {
-        const result = await runOcr(image, (next) => {
+        const result = await runSmartOcr(image, options, (next) => {
           if (runIdRef.current !== runId) return
           setProgress(next)
         })

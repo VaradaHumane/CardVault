@@ -220,3 +220,167 @@
   color: var(--text-muted);
   opacity: 0.7;
 }
+
+/*
+ * Low-emphasis action, for the reversible things sitting next to a primary
+ * action: removing a photo next to adding one. Borderless so it reads as
+ * tertiary, but it keeps the 2.75rem button height every other control uses so
+ * the touch targets stay uniform.
+ */
+.button-ghost {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.5rem;
+  min-height: 2.75rem;
+  padding: 0.625rem 1rem;
+  border: 1px solid transparent;
+  border-radius: var(--radius-md);
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 0.9375rem;
+  font-weight: 500;
+  cursor: pointer;
+  transition: color 0.15s ease-in-out, border-color 0.15s ease-in-out;
+}
+
+.button-ghost:hover:not(:disabled) {
+  color: var(--error-text);
+  border-color: var(--error-border);
+}
+
+.button-ghost:disabled {
+  cursor: not-allowed;
+  opacity: 0.7;
+}
+
+/* Icons inside buttons shrink to the text size rather than the 24px default. */
+.button__icon {
+  width: 1.125rem;
+  height: 1.125rem;
+  flex: none;
+}
+
+/*
+ * Destructive-action confirmations and the danger button.
+ *
+ * Shared rather than owned by the contact detail screen: the contact list now
+ * offers the same delete-and-confirm flow, and duplicating the rules would let
+ * the two drift apart.
+ */
+/* Delete confirmation sits inline so the choice is unmissable on mobile. */
+.confirm {
+  display: flex;
+  flex-direction: column;
+  gap: 0.375rem;
+  padding: 1rem;
+  border: 1px solid var(--error-border);
+  border-radius: var(--radius-md);
+  background: var(--error-bg);
+}
+
+.confirm__title {
+  font-size: 0.9375rem;
+  font-weight: 600;
+  color: var(--error-text);
+}
+
+.confirm__body {
+  color: var(--text);
+  font-size: 0.875rem;
+}
+
+.confirm__actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.625rem;
+  margin-top: 0.5rem;
+}
+
+.button-danger {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.5rem;
+  min-height: 2.75rem;
+  padding: 0.625rem 1rem;
+  border: 0;
+  border-radius: var(--radius-md);
+  background: var(--error-text);
+  color: #ffffff;
+  font-size: 0.9375rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background-color 0.15s ease-in-out;
+}
+
+.button-danger:hover:not(:disabled) {
+  background: #86341f;
+}
+
+.button-danger:disabled {
+  cursor: not-allowed;
+  opacity: 0.6;
+}
+
+/* Tag picker & theme switcher */
+.tag-picker {
+  display: flex;
+  flex-direction: column;
+  gap: 0.625rem;
+}
+
+.tag-picker__chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.375rem;
+}
+
+.tag-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3125rem;
+  min-height: 2.375rem;
+  padding: 0.25rem 0.75rem;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-pill);
+  background: var(--surface);
+  color: var(--text-muted);
+  font-size: 0.8125rem;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.tag-chip--active {
+  border-color: var(--accent);
+  background: var(--accent-tint);
+  color: var(--accent-strong);
+  font-weight: 600;
+}
+
+.tag-chip__icon {
+  width: 0.875rem;
+  height: 0.875rem;
+  flex: none;
+}
+
+.tag-picker__custom {
+  display: flex;
+  gap: 0.5rem;
+}
+
+.tag-picker__input {
+  flex: 1;
+  min-width: 0;
+}
+
+.tag-picker__add {
+  flex: none;
+}
+
+.theme-switcher {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  margin-top: 1rem;
+}

@@ -1,4 +1,4 @@
-import { useCallback, useId, useMemo, useState } from 'react'
+import { useCallback, useEffect, useId, useMemo, useState } from 'react'
 import { useScreenFocus } from '../hooks/useScreenFocus'
 import { Callout } from '../components/Callout'
 import {
@@ -10,7 +10,7 @@ import {
   RefreshIcon,
 } from '../components/Icon'
 import type { Contact } from '../types/contact'
-import { exportContactsToExcel, planSheetNames } from '../lib/export/exportContacts'
+import { exportContactsToExcel, loadExcelJs, planSheetNames } from '../lib/export/exportContacts'
 import { describeVcfExport, exportContactsToVcf } from '../lib/export/exportVcf'
 import { groupContactsByCompany, NO_COMPANY_LABEL } from '../lib/db'
 import './screens.css'
@@ -131,6 +131,13 @@ export function ExportCenter({
   const [vcfLastScope, setVcfLastScope] = useState<'all' | 'selection' | null>(null)
 
   const hasContacts = contacts.length > 0
+
+  // Warm the ExcelJS chunk when the Export Centre opens so an Excel export
+  // does not spend iOS Safari's transient user activation on a dynamic import.
+  useEffect(() => {
+    if (!hasContacts) return
+    void loadExcelJs().catch(() => undefined)
+  }, [hasContacts])
 
   /**
    * Company buckets, from the shared storage grouping so the labels here can

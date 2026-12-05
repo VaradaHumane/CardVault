@@ -5,12 +5,14 @@ import {
   type ImageDimensions,
 } from './imageDimensions'
 
-/** Formats the OCR engine reliably recognises. */
+/** Formats the OCR engine reliably recognises (plus HEIC where the browser can decode it). */
 export const ACCEPTED_IMAGE_TYPES = [
   'image/jpeg',
   'image/jpg',
   'image/png',
   'image/webp',
+  'image/heic',
+  'image/heif',
 ] as const
 
 /** Mirrors ACCEPTED_IMAGE_TYPES for the `accept` attribute on the file inputs. */
@@ -29,7 +31,14 @@ export const IMAGE_ACCEPT_ATTRIBUTE = [
  * converted: Tesseract cannot decode HEIC, so a `.heic` chosen from Files is
  * rejected. Photos captured through the in-page camera arrive as JPEG.
  */
-export const ACCEPTED_IMAGE_EXTENSIONS = ['.jpg', '.jpeg', '.png', '.webp'] as const
+export const ACCEPTED_IMAGE_EXTENSIONS = [
+  '.jpg',
+  '.jpeg',
+  '.png',
+  '.webp',
+  '.heic',
+  '.heif',
+] as const
 
 export const MAX_FILE_BYTES = 20 * 1024 * 1024
 
@@ -96,8 +105,26 @@ export class ImagePrepareError extends Error {
   }
 }
 
+export type CardRotation = 0 | 90 | 180 | 270
+
+/** Normalized crop rectangle in 0..1 coordinates of the source image. */
+export interface NormalizedCropRect {
+  x: number
+  y: number
+  width: number
+  height: number
+}
+
+export type CardPolarity = 'light' | 'dark'
+export type OcrEnhanceMode = 'auto' | 'standard' | 'invert'
+
+export interface ImagePrepareOptions {
+  rotationDeg?: CardRotation
+  crop?: NormalizedCropRect | null
+}
+
 export interface PreparedImage {
-  /** Downscaled, white-backed bitmap handed to the OCR engine. */
+  /** Cropped, rotated, white-backed bitmap used for storage & OCR preparation. */
   canvas: HTMLCanvasElement
   width: number
   height: number
@@ -118,6 +145,43 @@ export function formatBytes(bytes: number): string {
   }
 
   return `${value >= 10 ? value.toFixed(0) : value.toFixed(1)} ${units[unitIndex]}`
+}
+
+/** JPEG quality for the stored card photo. */
+const STORED_IMAGE_QUALITY = 0.82
+
+/**
+ * Encodes the prepared bitmap for storage.
+ *
+ * This stores the OCR bitmap rather than the untouched source file, which is a
+ * deliberate trade. At the 2200px cap every line of text on a business card is
+ * still legible, and a card photo encoded this way is on the order of a few
+ * hundred kilobytes instead of up to 20 MB. That ratio is the deciding factor:
+ * the photo is written to IndexedDB for every contact, and a phone's per-origin
+ * quota is the binding limit, so storing raw sources would start failing saves
+ * after a few dozen contacts on a typical device.
+ *
+ * Encoding also guarantees what was stored is exactly what was recognised. If a
+ * later parser fix improves the reading, the stored evidence matches the text.
+ *
+ * Resolves null when the browser cannot encode. Callers treat the photo as an
+ * enhancement and save the contact regardless: losing the contact because an
+ * optional attachment failed would be the worse outcome.
+ */
+export function encodePreparedImage(
+  prepared: PreparedImage,
+): Promise<Blob | null> {
+  return new Promise((resolve) => {
+    try {
+      prepared.canvas.toBlob(
+        (blob) => resolve(blob ?? null),
+        'image/jpeg',
+        STORED_IMAGE_QUALITY,
+      )
+    } catch {
+      resolve(null)
+    }
+  })
 }
 
 function hasAcceptedExtension(fileName: string): boolean {
@@ -147,7 +211,7 @@ export function getImageFileError(file: File | null): string | null {
   // iOS Safari can report an empty or vendor-specific type for camera roll
   // items, so fall back to the extension before rejecting.
   if (!typeIsAccepted && !hasAcceptedExtension(file.name)) {
-    return 'Please choose a JPG, PNG or WebP image.'
+    return 'Please choose a JPG, PNG, WebP or HEIC image.'
   }
 
   return null
@@ -176,7 +240,7 @@ export function describePrepareFailure(error: unknown): string {
     case 'too-many-pixels':
       return 'That image is too large to read on this device. Cropping it or exporting a smaller copy will work — a card only needs a readable photo, not a full-resolution one.'
     case 'decode-failed':
-      return 'That image could not be opened. It may be damaged, or still uploading. Try choosing it again.'
+      return 'That image could not be opened. If it is a HEIC photo on a non-Apple browser, save or screenshot it as JPG/PNG and try again.'
     case 'empty-dimensions':
       return 'That image came back empty. Please choose another one.'
     case 'no-canvas':
@@ -267,7 +331,32 @@ export function getOcrTargetSize(
  * where the header was unreadable, so an image that slipped past the cheap check
  * still cannot take the tab down.
  */
-export async function prepareImageForOcr(file: File): Promise<PreparedImage> {
+function clampCrop(
+  crop: NormalizedCropRect | null | undefined,
+  originalWidth: number,
+  originalHeight: number,
+): { sx: number; sy: number; sw: number; sh: number } {
+  if (crop === null || crop === undefined) {
+    return { sx: 0, sy: 0, sw: originalWidth, sh: originalHeight }
+  }
+
+  const x = Math.min(0.95, Math.max(0, crop.x))
+  const y = Math.min(0.95, Math.max(0, crop.y))
+  const w = Math.min(1 - x, Math.max(0.05, crop.width))
+  const h = Math.min(1 - y, Math.max(0.05, crop.height))
+
+  return {
+    sx: Math.round(x * originalWidth),
+    sy: Math.round(y * originalHeight),
+    sw: Math.max(1, Math.round(w * originalWidth)),
+    sh: Math.max(1, Math.round(h * originalHeight)),
+  }
+}
+
+export async function prepareImageForOcr(
+  file: File,
+  options: ImagePrepareOptions = {},
+): Promise<PreparedImage> {
   const declared = await readHeaderDimensions(file)
 
   if (declared !== null && exceedsPixelLimit(declared)) {
@@ -298,7 +387,13 @@ export async function prepareImageForOcr(file: File): Promise<PreparedImage> {
       )
     }
 
-    const { width, height } = getOcrTargetSize(originalWidth, originalHeight)
+    const rotationDeg: CardRotation = options.rotationDeg ?? 0
+    const { sx, sy, sw, sh } = clampCrop(options.crop, originalWidth, originalHeight)
+    const rotated = rotationDeg === 90 || rotationDeg === 270
+    const orientedWidth = rotated ? sh : sw
+    const orientedHeight = rotated ? sw : sh
+
+    const { width, height } = getOcrTargetSize(orientedWidth, orientedHeight)
 
     const canvas = document.createElement('canvas')
     canvas.width = width
@@ -315,10 +410,144 @@ export async function prepareImageForOcr(file: File): Promise<PreparedImage> {
 
     context.fillStyle = '#ffffff'
     context.fillRect(0, 0, width, height)
-    context.drawImage(image, 0, 0, width, height)
+
+    if (rotationDeg === 0) {
+      context.drawImage(image, sx, sy, sw, sh, 0, 0, width, height)
+    } else {
+      context.save()
+      context.translate(width / 2, height / 2)
+      context.rotate((rotationDeg * Math.PI) / 180)
+      const drawWidth = rotated ? height : width
+      const drawHeight = rotated ? width : height
+      context.drawImage(
+        image,
+        sx,
+        sy,
+        sw,
+        sh,
+        -drawWidth / 2,
+        -drawHeight / 2,
+        drawWidth,
+        drawHeight,
+      )
+      context.restore()
+    }
 
     return { canvas, width, height, originalWidth, originalHeight }
   } finally {
     URL.revokeObjectURL(objectUrl)
   }
+}
+
+/**
+ * Estimates whether a card has a dark background (e.g., black/navy/charcoal
+ * card with light or metallic text) by sampling pixel luminance across the
+ * canvas. Dark cards fail Tesseract's default binarization unless inverted.
+ */
+export function detectCardPolarity(canvas: HTMLCanvasElement): CardPolarity {
+  const context = canvas.getContext('2d')
+  if (context === null || canvas.width === 0 || canvas.height === 0) {
+    return 'light'
+  }
+
+  const { width, height } = canvas
+  const data = context.getImageData(0, 0, width, height).data
+  const stepX = Math.max(1, Math.floor(width / 48))
+  const stepY = Math.max(1, Math.floor(height / 48))
+
+  let darkCount = 0
+  let totalCount = 0
+  let luminanceSum = 0
+
+  for (let y = 0; y < height; y += stepY) {
+    for (let x = 0; x < width; x += stepX) {
+      const offset = (y * width + x) * 4
+      const lum =
+        0.299 * data[offset] + 0.587 * data[offset + 1] + 0.114 * data[offset + 2]
+      luminanceSum += lum
+      if (lum < 115) darkCount += 1
+      totalCount += 1
+    }
+  }
+
+  if (totalCount === 0) return 'light'
+
+  const mean = luminanceSum / totalCount
+  const darkFraction = darkCount / totalCount
+
+  return mean < 118 && darkFraction > 0.55 ? 'dark' : 'light'
+}
+
+/**
+ * Produces a contrast-normalized grayscale bitmap for Tesseract.
+ *
+ * Percentile stretching suppresses shadows and tinted paper while keeping anti-
+ * aliased text crisp; `invert` flips light-on-dark cards to dark-on-light.
+ */
+export function createEnhancedOcrCanvas(
+  source: HTMLCanvasElement,
+  options: { invert: boolean },
+): HTMLCanvasElement {
+  const canvas = document.createElement('canvas')
+  canvas.width = source.width
+  canvas.height = source.height
+
+  const targetContext = canvas.getContext('2d')
+  const sourceContext = source.getContext('2d')
+
+  if (targetContext === null || sourceContext === null) {
+    return source
+  }
+
+  const imageData = sourceContext.getImageData(0, 0, source.width, source.height)
+  const { data } = imageData
+  const pixelCount = source.width * source.height
+  const histogram = new Uint32Array(256)
+  const luminances = new Uint8Array(pixelCount)
+
+  for (let i = 0; i < pixelCount; i += 1) {
+    const offset = i * 4
+    const lum = Math.min(
+      255,
+      Math.max(
+        0,
+        Math.round(
+          0.299 * data[offset] + 0.587 * data[offset + 1] + 0.114 * data[offset + 2],
+        ),
+      ),
+    )
+    luminances[i] = lum
+    histogram[lum] += 1
+  }
+
+  // Find 2nd and 98th percentile luminance for robust contrast stretching.
+  const lowTarget = Math.floor(pixelCount * 0.02)
+  const highTarget = Math.floor(pixelCount * 0.98)
+  let cumulative = 0
+  let low = 0
+  let high = 255
+
+  for (let bin = 0; bin < 256; bin += 1) {
+    cumulative += histogram[bin]
+    if (cumulative <= lowTarget) low = bin
+    if (cumulative <= highTarget) high = bin
+  }
+
+  const span = Math.max(24, high - low)
+
+  for (let i = 0; i < pixelCount; i += 1) {
+    const stretched = Math.min(
+      255,
+      Math.max(0, Math.round(((luminances[i] - low) * 255) / span)),
+    )
+    const value = options.invert ? 255 - stretched : stretched
+    const offset = i * 4
+    data[offset] = value
+    data[offset + 1] = value
+    data[offset + 2] = value
+    data[offset + 3] = 255
+  }
+
+  targetContext.putImageData(imageData, 0, 0)
+  return canvas
 }
