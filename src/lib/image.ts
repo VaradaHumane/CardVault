@@ -479,18 +479,106 @@ export function detectCardPolarity(canvas: HTMLCanvasElement): CardPolarity {
 }
 
 /**
+ * Fast local illumination estimate via a 1/16th-scale box-blurred luminance map.
+ * Removes uneven phone shadows and warm room gradients across paper cards
+ * without using Canvas `ctx.filter` (which older iOS Safari ignores).
+ */
+function removeShadowsLightCard(
+  luminances: Uint8Array,
+  width: number,
+  height: number,
+): Uint8Array {
+  const step = 16
+  const gw = Math.max(2, Math.ceil(width / step))
+  const gh = Math.max(2, Math.ceil(height / step))
+  const grid = new Float32Array(gw * gh)
+
+  for (let gy = 0; gy < gh; gy += 1) {
+    const sy = Math.min(height - 1, gy * step)
+    const ey = Math.min(height, sy + step)
+    for (let gx = 0; gx < gw; gx += 1) {
+      const sx = Math.min(width - 1, gx * step)
+      const ex = Math.min(width, sx + step)
+      // Pick the 75th-percentile-like bright sample (max of 4 corners/center)
+      // so dark text strokes never pull the local background estimate down.
+      let bright = 0
+      for (let y = sy; y < ey; y += 4) {
+        const row = y * width
+        for (let x = sx; x < ex; x += 4) {
+          const v = luminances[row + x]
+          if (v > bright) bright = v
+        }
+      }
+      grid[gy * gw + gx] = Math.max(40, bright)
+    }
+  }
+
+  // Smooth the background grid (3x3 box pass) so tile boundaries are invisible.
+  const smoothed = new Float32Array(gw * gh)
+  for (let gy = 0; gy < gh; gy += 1) {
+    for (let gx = 0; gx < gw; gx += 1) {
+      let sum = 0
+      let count = 0
+      for (let dy = -1; dy <= 1; dy += 1) {
+        const ny = gy + dy
+        if (ny < 0 || ny >= gh) continue
+        for (let dx = -1; dx <= 1; dx += 1) {
+          const nx = gx + dx
+          if (nx < 0 || nx >= gw) continue
+          sum += grid[ny * gw + nx]
+          count += 1
+        }
+      }
+      smoothed[gy * gw + gx] = sum / count
+    }
+  }
+
+  const out = new Uint8Array(width * height)
+  for (let y = 0; y < height; y += 1) {
+    const fy = (y / Math.max(1, height - 1)) * (gh - 1)
+    const y0 = Math.floor(fy)
+    const y1 = Math.min(gh - 1, y0 + 1)
+    const wy = fy - y0
+    const row = y * width
+
+    for (let x = 0; x < width; x += 1) {
+      const fx = (x / Math.max(1, width - 1)) * (gw - 1)
+      const x0 = Math.floor(fx)
+      const x1 = Math.min(gw - 1, x0 + 1)
+      const wx = fx - x0
+
+      const top = smoothed[y0 * gw + x0] * (1 - wx) + smoothed[y0 * gw + x1] * wx
+      const bot = smoothed[y1 * gw + x0] * (1 - wx) + smoothed[y1 * gw + x1] * wx
+      const bg = top * (1 - wy) + bot * wy
+
+      const normalized = (luminances[row + x] / bg) * 242
+      out[row + x] = Math.min(255, Math.max(0, Math.round(normalized)))
+    }
+  }
+
+  return out
+}
+
+/**
  * Produces a contrast-normalized grayscale bitmap for Tesseract.
  *
- * Percentile stretching suppresses shadows and tinted paper while keeping anti-
- * aliased text crisp; `invert` flips light-on-dark cards to dark-on-light.
+ * Light cards use local shadow removal + contrast stretch; dark cards use
+ * percentile contrast stretch + inversion so white/gold text becomes crisp black
+ * on white paper. Small canvases (<1100px) are gently upscaled so fine print
+ * stays readable by Tesseract's LSTM model.
  */
 export function createEnhancedOcrCanvas(
   source: HTMLCanvasElement,
   options: { invert: boolean },
 ): HTMLCanvasElement {
+  const longest = Math.max(source.width, source.height)
+  const upscale = longest > 0 && longest < 1100 ? Math.min(2, 1400 / longest) : 1
+  const outWidth = Math.max(1, Math.round(source.width * upscale))
+  const outHeight = Math.max(1, Math.round(source.height * upscale))
+
   const canvas = document.createElement('canvas')
-  canvas.width = source.width
-  canvas.height = source.height
+  canvas.width = outWidth
+  canvas.height = outHeight
 
   const targetContext = canvas.getContext('2d')
   const sourceContext = source.getContext('2d')
@@ -499,15 +587,18 @@ export function createEnhancedOcrCanvas(
     return source
   }
 
-  const imageData = sourceContext.getImageData(0, 0, source.width, source.height)
+  targetContext.imageSmoothingEnabled = true
+  targetContext.imageSmoothingQuality = 'high'
+  targetContext.drawImage(source, 0, 0, outWidth, outHeight)
+
+  const imageData = targetContext.getImageData(0, 0, outWidth, outHeight)
   const { data } = imageData
-  const pixelCount = source.width * source.height
-  const histogram = new Uint32Array(256)
-  const luminances = new Uint8Array(pixelCount)
+  const pixelCount = outWidth * outHeight
+  const rawLuminances = new Uint8Array(pixelCount)
 
   for (let i = 0; i < pixelCount; i += 1) {
     const offset = i * 4
-    const lum = Math.min(
+    rawLuminances[i] = Math.min(
       255,
       Math.max(
         0,
@@ -516,11 +607,17 @@ export function createEnhancedOcrCanvas(
         ),
       ),
     )
-    luminances[i] = lum
-    histogram[lum] += 1
   }
 
-  // Find 2nd and 98th percentile luminance for robust contrast stretching.
+  const baseLuminances = options.invert
+    ? rawLuminances
+    : removeShadowsLightCard(rawLuminances, outWidth, outHeight)
+
+  const histogram = new Uint32Array(256)
+  for (let i = 0; i < pixelCount; i += 1) {
+    histogram[baseLuminances[i]] += 1
+  }
+
   const lowTarget = Math.floor(pixelCount * 0.02)
   const highTarget = Math.floor(pixelCount * 0.98)
   let cumulative = 0
@@ -538,7 +635,7 @@ export function createEnhancedOcrCanvas(
   for (let i = 0; i < pixelCount; i += 1) {
     const stretched = Math.min(
       255,
-      Math.max(0, Math.round(((luminances[i] - low) * 255) / span)),
+      Math.max(0, Math.round(((baseLuminances[i] - low) * 255) / span)),
     )
     const value = options.invert ? 255 - stretched : stretched
     const offset = i * 4

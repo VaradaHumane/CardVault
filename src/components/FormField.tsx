@@ -1,4 +1,5 @@
-import { useId } from 'react'
+import { useId, useMemo } from 'react'
+import { getAllDesignations } from '../lib/designations'
 import type { ContactFieldDef, ContactIssue } from '../types/contact'
 import './FormField.css'
 
@@ -28,6 +29,11 @@ type FormFieldProps = {
 export function FormField({ def, value, onChange, issues, submitted = false }: FormFieldProps) {
   const id = useId()
   const issuesId = `${id}-issues`
+  const listId = def.key === 'designation' ? `${id}-designations` : undefined
+  const designationOptions = useMemo(
+    () => (def.key === 'designation' ? getAllDesignations() : []),
+    [def.key],
+  )
   const hasIssues = issues.length > 0
   const showInvalid = submitted
 
@@ -63,12 +69,22 @@ export function FormField({ def, value, onChange, issues, submitted = false }: F
           rows={3}
         />
       ) : (
-        <input
-          {...sharedProps}
-          className="field__control"
-          type={def.type}
-          inputMode={def.inputMode ?? INPUT_MODES[def.type]}
-        />
+        <>
+          <input
+            {...sharedProps}
+            className="field__control"
+            type={def.type}
+            inputMode={def.inputMode ?? INPUT_MODES[def.type]}
+            list={listId}
+          />
+          {listId !== undefined && (
+            <datalist id={listId}>
+              {designationOptions.map((item) => (
+                <option key={item} value={item} />
+              ))}
+            </datalist>
+          )}
+        </>
       )}
 
       {hasIssues && (

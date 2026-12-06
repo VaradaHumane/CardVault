@@ -1,5 +1,11 @@
 import { createContact } from '../../src/lib/contact'
+import {
+  getCustomDesignations,
+  matchDesignationInLine,
+  saveCustomDesignations,
+} from '../../src/lib/designations'
 import { findDuplicateContacts } from '../../src/lib/duplicates'
+import type { OcrLineInfo } from '../../src/lib/ocr'
 import { parseContactText } from '../../src/lib/parseContact'
 import { parseQrPayload, parseVcfText } from '../../src/lib/qr'
 import { emptyContactFields, suggestWebsiteFromEmail } from '../../src/types/contact'
@@ -169,5 +175,65 @@ export default async function runCardParsingSuite(): Promise<void> {
       'https://balajitraders.co.in',
       'company domain suggested',
     )
+  })
+
+  await run('cross-checks designations longest-first with abbreviations & OCR typos', () => {
+    const asst = matchDesignationInLine('Asst. Manager - Operations')
+    assertEqual(asst?.canonical, 'Assistant Manager', 'Asst. Manager -> Assistant Manager')
+
+    const typo = matchDesignationInLine('Asistant Manager')
+    assertEqual(typo?.canonical, 'Assistant Manager', '1-char OCR typo still matches')
+
+    const dgm = matchDesignationInLine('Ramesh Patel - Dy. General Manager')
+    assertEqual(dgm?.canonical, 'Deputy General Manager', 'Dy. General Manager wins over Manager')
+    assertEqual(dgm?.remainder, 'Ramesh Patel', 'remainder preserves person name')
+
+    const prev = getCustomDesignations()
+    try {
+      saveCustomDesignations(['Jewel Appraiser'])
+      const { fields, matchedDesignation } = parseContactText(
+        'Suresh Soni\nJewel Appraiser\nSoni Jewels\n+91 98290 12345',
+      )
+      assertEqual(fields.designation, 'Jewel Appraiser', 'custom designation detected')
+      assertEqual(matchedDesignation, 'Jewel Appraiser', 'matchedDesignation reported')
+      assertEqual(fields.fullName, 'Suresh Soni', 'name extracted')
+      assertEqual(fields.company, 'Soni Jewels', 'company extracted')
+    } finally {
+      saveCustomDesignations(prev)
+    }
+  })
+
+  await run('handles big-company/small-person AND big-person/bottom-company layouts', () => {
+    // Layout 1: Huge company without Pvt Ltd at top, small person + designation below
+    const layoutCompanyFirst: OcrLineInfo[] = [
+      { text: 'Apex Realty', confidence: 92, x0: 40, y0: 40, x1: 400, y1: 100, height: 60, blockIndex: 0 },
+      { text: 'Ramesh Kulkarni', confidence: 90, x0: 40, y0: 140, x1: 280, y1: 168, height: 28, blockIndex: 1 },
+      { text: 'Assistant Manager', confidence: 91, x0: 40, y0: 175, x1: 260, y1: 199, height: 24, blockIndex: 1 },
+      { text: 'ramesh@apexrealty.in', confidence: 94, x0: 40, y0: 220, x1: 300, y1: 242, height: 22, blockIndex: 2 },
+      { text: '+91 98220 11223', confidence: 93, x0: 40, y0: 250, x1: 240, y1: 272, height: 22, blockIndex: 2 },
+    ]
+    const res1 = parseContactText(
+      layoutCompanyFirst.map((l) => l.text).join('\n'),
+      layoutCompanyFirst,
+    )
+    assertEqual(res1.fields.company, 'Apex Realty', 'company detected despite no suffix')
+    assertEqual(res1.fields.fullName, 'Ramesh Kulkarni', 'person detected despite smaller font')
+    assertEqual(res1.fields.designation, 'Assistant Manager', 'Assistant Manager detected')
+
+    // Layout 2: Big person name at top, company at the bottom
+    const layoutPersonFirst: OcrLineInfo[] = [
+      { text: 'Ananya Verma', confidence: 94, x0: 40, y0: 30, x1: 380, y1: 86, height: 56, blockIndex: 0 },
+      { text: 'Deputy General Manager', confidence: 92, x0: 40, y0: 95, x1: 340, y1: 121, height: 26, blockIndex: 0 },
+      { text: 'ananya.verma@novatech.io', confidence: 95, x0: 40, y0: 160, x1: 320, y1: 182, height: 22, blockIndex: 1 },
+      { text: '+91 98100 54321', confidence: 93, x0: 40, y0: 190, x1: 240, y1: 212, height: 22, blockIndex: 1 },
+      { text: 'NovaTech', confidence: 91, x0: 40, y0: 260, x1: 220, y1: 302, height: 42, blockIndex: 2 },
+    ]
+    const res2 = parseContactText(
+      layoutPersonFirst.map((l) => l.text).join('\n'),
+      layoutPersonFirst,
+    )
+    assertEqual(res2.fields.fullName, 'Ananya Verma', 'big-font person at top')
+    assertEqual(res2.fields.designation, 'Deputy General Manager', 'DGM designation')
+    assertEqual(res2.fields.company, 'NovaTech', 'single-word company at bottom matched via domain')
   })
 }

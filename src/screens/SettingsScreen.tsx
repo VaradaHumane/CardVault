@@ -1,5 +1,6 @@
 import { useRef, useState } from 'react'
 import { Callout } from '../components/Callout'
+import { DesignationsManager } from '../components/DesignationsManager'
 import { DownloadIcon, UploadIcon } from '../components/Icon'
 import { InstallGuide } from '../components/InstallGuide'
 import { OfflineOcrStatus } from '../components/OfflineOcrStatus'
@@ -161,6 +162,13 @@ export function SettingsScreen({
             </button>
           ))}
         </div>
+      </section>
+
+      <section className="panel" aria-labelledby="designations-heading">
+        <h2 className="section-title" id="designations-heading">
+          Designations list
+        </h2>
+        <DesignationsManager />
       </section>
 
       <section className="panel" aria-labelledby="install-heading">

@@ -1,21 +1,25 @@
 import type { ContactFields, ContactTextField } from '../types/contact'
 import { emptyContactFields } from '../types/contact'
+import { getAllDesignations, matchDesignationInLine } from './designations'
+import type { OcrLineInfo } from './ocr'
 import { asText, truncateToCodePoints } from './text'
 
 /**
- * Deterministic OCR text parser.
+ * Layout-aware deterministic OCR text parser.
  *
- * Designed to handle Indian, Western, bilingual/Unicode, and modern designer
- * business cards without guessing wildly. Labelled lines and inline delimiter
- * segments are extracted first, then structured identifiers (email, LinkedIn,
- * URLs, phone numbers with Indian & global formats), then name, company, role,
- * multi-line address, city, state, country, and remaining notes (e.g. GSTIN).
+ * Combines:
+ * - Predefined + custom designation cross-checking (`designations.ts`)
+ * - Font height & block geometry from Tesseract (`OcrLineInfo[]`)
+ * - Email local-part <-> Person Name & Email/Website domain <-> Company Name matching
+ * - Indian, Western, and multilingual card formats
  */
 
 export interface ParsedContact {
   fields: ContactFields
   /** Short statements about what was *not* found, shown on the review screen. */
   diagnostics: string[]
+  /** Canonical designation matched from the predefined/custom designations list, if any. */
+  matchedDesignation?: string | null
 }
 
 const EMAIL_PATTERN =
@@ -32,23 +36,16 @@ const URL_PATTERN = new RegExp(
   'gi',
 )
 
-/**
- * Matches grouped numbers ("+91 98765 43210", "(022) 2654-3210", "+1 415 555 0199")
- * as well as unspaced 10-13 digit Indian/international mobile numbers ("+919876543210",
- * "9876543210", "09876543210").
- */
 const PHONE_PATTERN =
   /(?:\+\d{1,3}[\s.-]?)?(?:\(\d{2,5}\)[\s.-]?)?(?:\d{1,5}(?:[\s.-]\d{2,5}){1,5}|\d{10,13})(?:\s?(?:ext|extn|x)\.?\s?\d{1,6})?/g
 
 const DATE_LIKE_PATTERN = /^\d{4}[-/.]\d{1,2}[-/.]\d{1,2}$/
 
-/** Non-phone business IDs common on Indian & international cards (GSTIN, CIN, PAN, FSSAI). */
 const NON_PHONE_ID_PREFIX =
   /\b(?:gst|gstin|cin|pan|fssai|udyam|tin|tan|iso|vat|ifsc|pin|pincode|zip)\s*[:-]?\s*$/i
 const GSTIN_PATTERN = /\b\d{2}[A-Z]{5}\d{4}[A-Z][1-9A-Z]Z[0-9A-Z]\b/i
 const CIN_PATTERN = /\b[LU]\d{5}[A-Z]{2}\d{4}[A-Z]{3}\d{6}\b/i
 
-/** Longest run of leftover card text kept as notes. */
 const MAX_NOTES_LENGTH = 600
 
 const LABEL_LINE_PATTERN =
@@ -189,37 +186,46 @@ const CREDENTIAL_TOKENS = new Set([
   'be', 'btech', 'mtech', 'mbbs', 'bds', 'ca', 'cs', 'fcma', 'fcs',
 ])
 
-const COMPANY_TOKENS = new Set([
+/** Strong legal/corporate suffixes. */
+const COMPANY_LEGAL_TOKENS = new Set([
   'inc', 'llc', 'llp', 'ltd', 'limited', 'corp', 'corporation', 'co', 'company',
   'gmbh', 'pvt', 'private', 'plc', 'pte', 'srl', 'oy', 'ab', 'as', 'kk',
-  'holdings', 'group', 'technologies', 'technology', 'tech', 'solutions',
-  'systems', 'services', 'enterprise', 'enterprises', 'industries', 'labs',
-  'laboratories', 'studio', 'studios', 'agency', 'agencies', 'associates',
-  'consulting', 'consultants', 'consultancy', 'partners', 'capital', 'ventures',
-  'media', 'digital', 'networks', 'software', 'international', 'global',
-  'bank', 'university', 'institute', 'hospital', 'clinic', 'foundation',
-  'trust', 'resorts', 'hotels', 'logistics',
-  // Common Indian business words
+  'holdings', 'group', 'enterprises', 'enterprise', 'industries', 'associates',
+  'consultancy', 'ventures', 'partners', 'co-op',
+])
+
+/** Industry / business nouns commonly part of company names without "Pvt Ltd". */
+const COMPANY_INDUSTRY_TOKENS = new Set([
+  'technologies', 'technology', 'tech', 'solutions', 'systems', 'services',
+  'labs', 'laboratories', 'studio', 'studios', 'agency', 'agencies',
+  'consulting', 'consultants', 'capital', 'media', 'digital', 'networks',
+  'software', 'international', 'global', 'bank', 'university', 'institute',
+  'hospital', 'clinic', 'foundation', 'trust', 'resorts', 'hotels', 'logistics',
   'traders', 'trading', 'exports', 'imports', 'jewellers', 'jewelers',
+  'jewels', 'jewellery', 'jewelry', 'gems', 'diamonds',
   'builders', 'developers', 'infra', 'infrastructure', 'pharma', 'pharmaceuticals',
   'textiles', 'constructions', 'chemicals', 'motors', 'automobiles',
   'electronics', 'optics', 'hospitality', 'foods', 'garments', 'fabrics',
   'handicrafts', 'steels', 'alloys', 'plastics', 'machinery', 'hardware',
-  'emporium', 'printers', 'packaging', 'co-op',
+  'emporium', 'printers', 'packaging', 'realty', 'properties', 'estates',
+  'engineering', 'manufacturing', 'dental', 'optical', 'academy', 'school',
+  'college', 'travels', 'tours', 'holidays', 'healthcare', 'diagnostics',
+  'communications', 'advertising', 'creations', 'designs', 'interiors',
+  'stores', 'mart', 'catering', 'events', 'pharmacy', 'collections',
+  'india', 'bharat', 'overseas', 'worldwide',
 ])
 
-const DESIGNATION_TOKENS = new Set([
-  'ceo', 'cto', 'cfo', 'coo', 'cio', 'cmo', 'ciso', 'cmd',
-  'president', 'vice', 'vp', 'svp', 'evp', 'avp',
-  'chairman', 'chairwoman', 'founder', 'cofounder', 'owner', 'proprietor',
-  'principal', 'partner', 'director', 'manager', 'head', 'chief', 'officer',
-  'executive', 'lead', 'engineer', 'developer', 'designer', 'architect',
-  'consultant', 'analyst', 'specialist', 'coordinator', 'administrator',
-  'supervisor', 'advisor', 'associate', 'scientist', 'researcher', 'professor',
-  'senior', 'junior', 'trainee', 'intern', 'md', 'gm', 'pm',
-  'advocate', 'chartered', 'accountant', 'zonal', 'regional', 'branch',
-  'managing', 'general', 'assistant', 'deputy', 'broker', 'dealer',
-  'distributor', 'stockist', 'franchisee',
+const ALL_COMPANY_TOKENS = new Set([
+  ...COMPANY_LEGAL_TOKENS,
+  ...COMPANY_INDUSTRY_TOKENS,
+])
+
+const TAGLINE_TOKENS = new Set([
+  'your', 'our', 'we', 'you', 'trusted', 'quality', 'excellence', 'best',
+  'leading', 'delivering', 'serving', 'committed', 'passion', 'since',
+  'established', 'estd', 'certified', 'specialist', 'specialists', 'all',
+  'kinds', 'deals', 'dealing', 'wholesale', 'retail', 'manufacturers',
+  'suppliers', 'importers', 'exporters', 'one-stop', 'complete',
 ])
 
 const DEPARTMENT_TOKENS = new Set([
@@ -230,6 +236,12 @@ const DEPARTMENT_TOKENS = new Set([
   'training', 'administration', 'relations', 'communications', 'tax', 'audit',
   'risk', 'security', 'and', 'of', 'the', 'department', 'dept', 'division',
   'team', 'group',
+])
+
+const FREE_WEBMAIL_DOMAINS = new Set([
+  'gmail', 'googlemail', 'yahoo', 'ymail', 'outlook', 'hotmail', 'live',
+  'msn', 'icloud', 'me', 'mac', 'rediffmail', 'proton', 'protonmail', 'aol',
+  'zoho',
 ])
 
 const COUNTRY_NAMES = [
@@ -312,7 +324,6 @@ const STREET_TOKENS = [
   'building', 'bldg', 'apartment', 'apt', 'marg', 'highway', 'hwy', 'park',
   'plaza', 'square', 'court', 'ct', 'place', 'pl', 'via', 'viale', 'corso',
   'rue', 'avenida', 'calle', 'platz', 'gasse', 'weg', 'straat',
-  // Indian address markers
   'flat', 'survey', 'door', 'shop', 'sco', 'scf', 'sector', 'phase', 'stage',
   'cross', 'main', 'nagar', 'colony', 'vihar', 'enclave', 'layout', 'extn',
   'extension', 'chowk', 'bazaar', 'bazar', 'puram', 'puri', 'ganj', 'bagh',
@@ -327,6 +338,10 @@ interface WorkLine {
   text: string
   original: string
   consumed: boolean
+  /** Font box height in px when available from Tesseract blocks. */
+  height: number | null
+  y0: number | null
+  blockIndex: number | null
 }
 
 function normalizeWhitespace(value: string): string {
@@ -354,7 +369,7 @@ function containsToken(value: string, dictionary: ReadonlySet<string>): boolean 
 }
 
 function stripTrailingPunctuation(value: string): string {
-  return value.replace(/^[\s,;|/]+|[\s,;|/]+$/g, '')
+  return value.replace(/^[\s,;|/:-]+|[\s,;|/:-]+$/g, '')
 }
 
 function collapse(value: string): string {
@@ -519,7 +534,6 @@ function assignPhone(
   }
 }
 
-/** Strips trailing academic/professional credentials ("Jane Doe, PhD" -> "Jane Doe"). */
 function stripCredentials(text: string): string {
   const parts = collapse(text).split(',').map((p) => p.trim()).filter(Boolean)
   if (parts.length > 1) {
@@ -531,11 +545,11 @@ function stripCredentials(text: string): string {
   return text
 }
 
-function looksLikeNameCandidate(rawText: string): boolean {
+function looksLikeNameShape(rawText: string): boolean {
   const text = stripCredentials(rawText)
 
   if (/\d/.test(text)) return false
-  if (/[@]/.test(text)) return false
+  if (/[@&]/.test(text)) return false
   if (GSTIN_PATTERN.test(text) || CIN_PATTERN.test(text)) return false
 
   URL_PATTERN.lastIndex = 0
@@ -552,17 +566,15 @@ function looksLikeNameCandidate(rawText: string): boolean {
       !CREDENTIAL_TOKENS.has(normalizeToken(part)),
   )
 
-  if (meaningful.length < 2 || meaningful.length > 5) return false
+  if (meaningful.length < 2 || meaningful.length > 4) return false
 
   const remaining = meaningful.join(' ')
 
-  if (containsToken(remaining, COMPANY_TOKENS)) return false
-  if (containsToken(remaining, DESIGNATION_TOKENS)) return false
+  if (containsToken(remaining, ALL_COMPANY_TOKENS)) return false
   if (containsToken(remaining, DEPARTMENT_TOKENS)) return false
   if (containsToken(remaining, STREET_TOKEN_SET)) return false
+  if (containsToken(remaining, TAGLINE_TOKENS)) return false
 
-  // Supports Latin accented letters, hyphens, apostrophes, and non-Latin scripts
-  // (e.g. Devanagari words on bilingual Indian cards).
   return meaningful.every(
     (part) =>
       /^[\p{Lu}][\p{L}'’-]*\.?$/u.test(part) ||
@@ -588,57 +600,6 @@ function splitFullName(fullName: string): {
   }
 }
 
-function findName(lines: WorkLine[], startIndex: number): number {
-  let bestIndex = -1
-  let bestScore = Number.NEGATIVE_INFINITY
-
-  for (let index = startIndex; index < lines.length; index += 1) {
-    const line = lines[index]
-
-    if (line.consumed) continue
-
-    const text = collapse(line.text)
-
-    if (!looksLikeNameCandidate(text)) continue
-
-    const parts = tokens(stripCredentials(text))
-    let score = 10
-
-    if (parts.length === 2 || parts.length === 3) score += 4
-    if (index < lines.length / 2) score += 3
-    if (/\s/.test(text)) score += 1
-    // Slight preference for Title Case over ALL-CAPS (ALL-CAPS is often a company logo).
-    if (/[a-z]/.test(text)) score += 2
-
-    score += Math.max(0, (lines.length - index) / lines.length)
-
-    if (score > bestScore) {
-      bestScore = score
-      bestIndex = index
-    }
-  }
-
-  return bestIndex
-}
-
-function findByTokens(
-  lines: WorkLine[],
-  dictionary: ReadonlySet<string>,
-): number {
-  for (let index = 0; index < lines.length; index += 1) {
-    const line = lines[index]
-
-    if (line.consumed) continue
-    if (containsToken(line.text, dictionary)) return index
-  }
-
-  return -1
-}
-
-/**
- * Matches US ZIP ("94105", "94105-1234"), Indian 6-digit PIN ("560001", "560 001"),
- * or UK/Canadian alphanumeric postcodes ("SW1A 1AA", "M5V 2T6").
- */
 const POSTCODE_PATTERN =
   /\b(?:\d{5}(?:-\d{4})?|\d{3}\s?\d{3}|\d{4,5}|[A-Z]{1,2}\d[A-Z\d]?\s?\d[A-Z]{2}|[A-Z]\d[A-Z]\s?\d[A-Z]\d)\b/i
 
@@ -653,23 +614,40 @@ function stripPostcode(value: string): string {
 
 function looksLikeAllCapsLine(text: string): boolean {
   const letters = text.replace(/[^\p{L}]/gu, '')
-
   if (letters.length < 3) return false
-
   return letters === letters.toUpperCase() && /\p{Lu}{3}/u.test(letters)
 }
 
-/**
- * Splits lines containing inline separators (`|`, `•`, ` · `, ` // `) so
- * "Jane Doe | CEO" or "a@b.com | +91 98765 43210" become individual segments.
- */
-function splitRawLines(rawText: string): WorkLine[] {
-  const normalized = rawText
+function splitRawLines(rawText: string, layoutLines?: OcrLineInfo[]): WorkLine[] {
+  const normalized = (rawText || '')
     .replace(/[\u2018\u2019\u201b\u2032]/g, "'")
     .replace(/[\u201c\u201d\u201f\u2033]/g, '"')
     .replace(/[\u2010-\u2015\u2212]/g, '-')
 
   const result: WorkLine[] = []
+
+  if (layoutLines && layoutLines.length > 0) {
+    for (const info of layoutLines) {
+      const cleaned = normalizeWhitespace(info.text)
+      if (cleaned === '') continue
+      const segments = cleaned
+        .split(/\s*(?:\||[\u2022\u25aa\u25cf\u00b7]|(?<!:)\/\/)\s*/)
+        .map((s) => s.trim())
+        .filter((s) => s !== '')
+
+      for (const seg of segments) {
+        result.push({
+          text: seg,
+          original: seg,
+          consumed: false,
+          height: info.height,
+          y0: info.y0,
+          blockIndex: info.blockIndex,
+        })
+      }
+    }
+    return result
+  }
 
   for (const rawLine of normalized.split(/\r?\n/)) {
     const cleaned = rawLine.replace(/[ \t]+/g, ' ').trim()
@@ -681,20 +659,253 @@ function splitRawLines(rawText: string): WorkLine[] {
       .filter((s) => s !== '')
 
     for (const seg of segments) {
-      result.push({ text: seg, original: seg, consumed: false })
+      result.push({
+        text: seg,
+        original: seg,
+        consumed: false,
+        height: null,
+        y0: null,
+        blockIndex: null,
+      })
     }
   }
 
   return result
 }
 
+function extractDomainKeywords(email: string, website: string): string[] {
+  const candidates: string[] = []
+  const pushHost = (host: string) => {
+    const cleanHost = host.toLowerCase().replace(/^www\./, '').split('/')[0]
+    const root = cleanHost.split('.')[0] ?? ''
+    if (root.length >= 3 && !FREE_WEBMAIL_DOMAINS.has(root)) {
+      candidates.push(root)
+    }
+  }
+
+  if (email.includes('@')) pushHost(email.split('@')[1] ?? '')
+  if (website !== '') {
+    pushHost(website.replace(/^https?:\/\//i, ''))
+  }
+
+  return [...new Set(candidates)]
+}
+
+function matchesDomainHint(lineText: string, domainRoots: string[]): boolean {
+  if (domainRoots.length === 0) return false
+  const compactLine = lineText.toLowerCase().replace(/[^a-z0-9]/g, '')
+  if (compactLine.length < 3) return false
+
+  const lineWords = tokens(lineText)
+    .map(normalizeToken)
+    .filter((w) => w.length >= 3 && !ALL_COMPANY_TOKENS.has(w))
+  const joinedSignificant = lineWords.join('')
+
+  return domainRoots.some((root) => {
+    if (compactLine.includes(root)) return true
+    if (joinedSignificant.length >= 4 && root.includes(joinedSignificant)) return true
+    return lineWords.some((w) => w.length >= 4 && root.includes(w))
+  })
+}
+
+function matchesEmailLocalPart(lineText: string, email: string): boolean {
+  if (!email.includes('@')) return false
+  const local = email.split('@')[0].toLowerCase().replace(/[^a-z]/g, '')
+  if (local.length < 3) return false
+  if (['info', 'sales', 'support', 'contact', 'hello', 'admin', 'office', 'hr', 'enquiry'].includes(local)) {
+    return false
+  }
+
+  const nameWords = tokens(stripCredentials(lineText))
+    .map(normalizeToken)
+    .filter((w) => w.length >= 3 && !HONORIFICS.has(w))
+
+  return nameWords.some((w) => local.includes(w))
+}
+
+function isLikelyAddressOrId(text: string): boolean {
+  if (GSTIN_PATTERN.test(text) || CIN_PATTERN.test(text)) return true
+  const withoutHonorifics = tokens(text)
+    .filter((t) => !HONORIFICS.has(normalizeToken(t)))
+    .join(' ')
+  if (containsToken(withoutHonorifics, STREET_TOKEN_SET)) return true
+  if (/^\s*(?:#|no\.?\s*)?\d+[A-Za-z/-]*[\s,]/i.test(text)) return true
+  if (matchPostcode(text) !== null && /,/.test(text)) return true
+  if (extractPhrase(text, MAJOR_CITIES) !== null && /,/.test(text)) return true
+  if (extractPhrase(text, REGION_NAMES) !== null && /,/.test(text)) return true
+  return false
+}
+
+function isLikelyTagline(text: string): boolean {
+  const words = tokens(text)
+  if (words.length >= 6 && !containsToken(text, COMPANY_LEGAL_TOKENS)) return true
+  if (containsToken(text, TAGLINE_TOKENS) && !containsToken(text, COMPANY_LEGAL_TOKENS)) {
+    return true
+  }
+  return false
+}
+
+function medianHeight(lines: WorkLine[]): number | null {
+  const heights = lines
+    .map((l) => l.height)
+    .filter((h): h is number => h !== null && h > 0)
+    .sort((a, b) => a - b)
+  if (heights.length === 0) return null
+  return heights[Math.floor(heights.length / 2)]
+}
+
 /**
- * Parses OCR output into editable contact fields.
+ * Jointly resolves Person Name and Company Name across remaining lines using
+ * font prominence, email/website domain clues, email local-part clues, business
+ * suffixes, and proximity to the detected Designation.
  */
-export function parseContactText(rawText: string): ParsedContact {
+function resolveNameAndCompany(
+  lines: WorkLine[],
+  fields: ContactFields,
+  designationIndex: number,
+  designationsList: readonly string[],
+): { nameIndex: number; companyIndex: number } {
+  const medHeight = medianHeight(lines)
+  const domainRoots = extractDomainKeywords(fields.email, fields.website)
+
+  const candidates: Array<{
+    index: number
+    personScore: number
+    companyScore: number
+  }> = []
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i]
+    if (line.consumed) continue
+
+    const text = collapse(line.text)
+    if (text === '' || text.length < 2) continue
+    if (!/[\p{L}]{2}/u.test(text)) continue
+    if (isLikelyAddressOrId(text) || isLikelyTagline(text)) continue
+
+    const words = tokens(text)
+    if (words.length > 7) continue
+
+    const hasHonorific = words.some((w) => HONORIFICS.has(normalizeToken(w)))
+    const hasLegal = containsToken(text, COMPANY_LEGAL_TOKENS)
+    const hasIndustry = containsToken(text, COMPANY_INDUSTRY_TOKENS)
+    const hasAmpersand = /\s&\s/.test(text)
+    const hasDigits = /\d/.test(text)
+    const isAllCaps = looksLikeAllCapsLine(text)
+    const domainHit = matchesDomainHint(text, domainRoots)
+    const emailNameHit = matchesEmailLocalPart(text, fields.email)
+    const nameShaped = looksLikeNameShape(text)
+    const isDesigOnly = matchDesignationInLine(text, designationsList)?.coversLine === true
+
+    if (isDesigOnly) continue
+
+    const isLargeFont =
+      medHeight !== null && line.height !== null && line.height >= medHeight * 1.22
+    const isLargestGroup =
+      medHeight !== null && line.height !== null && line.height >= medHeight * 1.4
+
+    let personScore = -100
+    if (!hasLegal && !hasAmpersand && !hasDigits && nameShaped) {
+      personScore = 16
+      if (hasHonorific) personScore += 32
+      if (emailNameHit) personScore += 45
+      if (words.length === 2 || words.length === 3) personScore += 6
+      if (/[a-z]/.test(text)) personScore += 4
+      if (isLargeFont) personScore += 12
+      if (isLargestGroup) personScore += 6
+      if (i < lines.length / 2) personScore += 4
+      if (
+        designationIndex !== -1 &&
+        Math.abs(i - designationIndex) <= 2
+      ) {
+        // Person names usually sit immediately above or below their designation.
+        personScore += i < designationIndex ? 22 : 14
+      }
+    }
+
+    let companyScore = -100
+    if (!hasHonorific && !emailNameHit) {
+      if (hasLegal || domainHit || hasIndustry || hasAmpersand || isAllCaps || isLargeFont || words.length <= 4) {
+        companyScore = 4
+        if (hasLegal) companyScore += 45
+        if (domainHit) companyScore += 48
+        if (hasAmpersand) companyScore += 30
+        if (hasIndustry) companyScore += 24
+        if (isAllCaps) companyScore += 14
+        if (hasDigits) companyScore += 10
+        if (isLargeFont) companyScore += 12
+        if (isLargestGroup) companyScore += 6
+        // Slight preference for companies not matching a plain 2-word Title-Case person name
+        if (nameShaped && !hasLegal && !hasIndustry && !domainHit && !isAllCaps) {
+          companyScore -= 2
+        }
+        // Companies often appear near top or bottom (above address).
+        if (i === 0 || i >= lines.length - 3) companyScore += 3
+      }
+    }
+
+    candidates.push({ index: i, personScore, companyScore })
+  }
+
+  let bestNameIdx = -1
+  let bestCompanyIdx = -1
+  let bestJoint = 0
+
+  // Option A: pick both name and company from distinct lines.
+  if (fields.fullName === '' && fields.company === '') {
+    for (const p of candidates) {
+      if (p.personScore <= 0) continue
+      for (const c of candidates) {
+        if (c.index === p.index || c.companyScore <= 0) continue
+        const total = p.personScore + c.companyScore
+        if (total > bestJoint) {
+          bestJoint = total
+          bestNameIdx = p.index
+          bestCompanyIdx = c.index
+        }
+      }
+    }
+  }
+
+  // Option B: only one of them is missing or only one candidate scored positively.
+  if (bestNameIdx === -1 && fields.fullName === '') {
+    let bestP = 0
+    for (const p of candidates) {
+      if (p.index === bestCompanyIdx) continue
+      if (p.personScore > bestP) {
+        bestP = p.personScore
+        bestNameIdx = p.index
+      }
+    }
+  }
+
+  if (bestCompanyIdx === -1 && fields.company === '') {
+    let bestC = 1
+    for (const c of candidates) {
+      if (c.index === bestNameIdx) continue
+      if (c.companyScore > bestC) {
+        bestC = c.companyScore
+        bestCompanyIdx = c.index
+      }
+    }
+  }
+
+  return { nameIndex: bestNameIdx, companyIndex: bestCompanyIdx }
+}
+
+/**
+ * Parses OCR output (plus optional Tesseract line geometry) into editable contact fields.
+ */
+export function parseContactText(
+  rawText: string,
+  layoutLines?: OcrLineInfo[],
+): ParsedContact {
   const fields = emptyContactFields()
-  const lines: WorkLine[] = splitRawLines(rawText)
+  const lines: WorkLine[] = splitRawLines(rawText, layoutLines)
+  const designationsList = getAllDesignations()
   let primaryWasPreferred = false
+  let matchedDesignation: string | null = null
+  let designationLineIndex = -1
 
   const assign = (
     key: ContactTextField,
@@ -717,11 +928,11 @@ export function parseContactText(rawText: string): ParsedContact {
   }
 
   // 1. Explicit "Label: value" lines.
-  for (const line of lines) {
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i]
     if (line.consumed) continue
 
     const labelMatch = LABEL_LINE_PATTERN.exec(line.text)
-
     if (labelMatch === null) continue
 
     const label = labelMatch[1].toLowerCase().replace(/[.\s]+$/, '').trim()
@@ -746,6 +957,15 @@ export function parseContactText(rawText: string): ParsedContact {
       } else {
         appendNote(fields, `${labelMatch[1]}: ${value}`)
       }
+    } else if (target === 'designation') {
+      const match = matchDesignationInLine(value, designationsList)
+      if (match !== null) {
+        matchedDesignation = match.canonical
+        assign('designation', match.canonical)
+      } else {
+        assign('designation', value)
+      }
+      designationLineIndex = i
     } else {
       assign(target, value)
     }
@@ -758,12 +978,10 @@ export function parseContactText(rawText: string): ParsedContact {
     if (line.consumed) continue
 
     const spacedMatch = SPACED_LABEL_PATTERN.exec(line.text)
-
     if (spacedMatch === null) continue
 
     const label = spacedMatch[1].toLowerCase().replace(/[.\s]+$/, '').trim()
     const target = FIELD_LABELS[label]
-
     if (target === undefined) continue
 
     const value = spacedMatch[2]
@@ -788,24 +1006,29 @@ export function parseContactText(rawText: string): ParsedContact {
     line.consumed = true
   }
 
-  // 3. Short phone labels such as "M:", "Mob:", "T:", "Ph:", "F:", "WA:".
+  // 3. Short phone labels ("M:", "Mob:", "T:", "Ph:", "F:", "WA:").
   for (const line of lines) {
     if (line.consumed) continue
 
     const shortMatch = SHORT_PHONE_LABEL_PATTERN.exec(line.text)
-
     if (shortMatch === null) continue
 
     const shortKey = shortMatch[1].toLowerCase()
     const isPrimary = PRIMARY_PHONE_SHORT_LABELS.has(shortKey)
     const isAlt = ALTERNATE_PHONE_SHORT_LABELS.has(shortKey)
-
     if (!isPrimary && !isAlt) continue
 
     const value = shortMatch[2]
     const phoneCandidates = isPhoneLike(value)
       ? [collapse(value)]
-      : findPhoneCandidates({ text: value, original: value, consumed: false })
+      : findPhoneCandidates({
+          text: value,
+          original: value,
+          consumed: false,
+          height: null,
+          y0: null,
+          blockIndex: null,
+        })
 
     if (phoneCandidates.length === 0) continue
 
@@ -821,7 +1044,6 @@ export function parseContactText(rawText: string): ParsedContact {
     if (fields.email !== '') break
 
     const emailMatch = EMAIL_PATTERN.exec(line.text)
-
     if (emailMatch === null) continue
 
     assign('email', emailMatch[0])
@@ -831,7 +1053,6 @@ export function parseContactText(rawText: string): ParsedContact {
 
   for (const line of lines) {
     const linkedinMatch = LINKEDIN_PATTERN.exec(line.text)
-
     if (linkedinMatch === null) continue
 
     assign('linkedin', normalizeWebsite(linkedinMatch[0]))
@@ -842,7 +1063,6 @@ export function parseContactText(rawText: string): ParsedContact {
     if (fields.website !== '') break
 
     const urlMatch = URL_PATTERN.exec(line.text)
-
     if (urlMatch === null) continue
     if (LINKEDIN_PATTERN.test(urlMatch[0])) {
       URL_PATTERN.lastIndex = 0
@@ -866,11 +1086,74 @@ export function parseContactText(rawText: string): ParsedContact {
     }
   }
 
-  // 6. Name: prefer a labelled value, otherwise the strongest name-shaped line.
-  if (fields.fullName === '') {
-    const nameIndex = findName(lines, 0)
+  // 6. Cross-check card against the predefined + custom designations list BEFORE
+  // resolving Name/Company, so "Assistant Manager" / "Managing Director" claims
+  // its line (or splits "Rajesh Sharma - Assistant Manager") and gives us an
+  // anchor for the person's name right next to it.
+  if (fields.designation === '') {
+    let bestMatch: {
+      index: number
+      canonical: string
+      remainder: string
+      coversLine: boolean
+      score: number
+    } | null = null
 
-    if (nameIndex !== -1) {
+    for (let i = 0; i < lines.length; i += 1) {
+      const line = lines[i]
+      if (line.consumed) continue
+
+      const text = collapse(line.text)
+      if (text === '' || isLikelyAddressOrId(text)) continue
+      // Don't mistake a company name like "Sunrise Management Consultants Pvt. Ltd." for a title.
+      if (containsToken(text, COMPANY_LEGAL_TOKENS)) continue
+
+      const hit = matchDesignationInLine(text, designationsList)
+      if (hit === null) continue
+
+      if (bestMatch === null || hit.score > bestMatch.score) {
+        bestMatch = { index: i, ...hit }
+      }
+    }
+
+    if (bestMatch !== null) {
+      const line = lines[bestMatch.index]
+      const rawLine = collapse(line.text)
+      const deptMatch = /(?:department|dept\.?)\s*[:-]?\s*(.+)$/i.exec(rawLine)
+
+      if (deptMatch !== null) {
+        const beforeDept = collapse(rawLine.slice(0, deptMatch.index))
+        const hitBeforeDept = matchDesignationInLine(beforeDept, designationsList)
+        assign('designation', hitBeforeDept?.canonical ?? beforeDept)
+        assign('department', deptMatch[1])
+        line.consumed = true
+      } else if (bestMatch.coversLine) {
+        assign('designation', bestMatch.canonical)
+        matchedDesignation = bestMatch.canonical
+        line.consumed = true
+      } else {
+        // Line contains both a designation and something else (e.g. "Rajesh Sharma - Manager"
+        // or "Manager, Sales"). Put the remainder back into `line.text` so Name/Dept
+        // resolution can still read it!
+        assign('designation', bestMatch.canonical, false)
+        matchedDesignation = bestMatch.canonical
+        line.text = bestMatch.remainder
+      }
+
+      designationLineIndex = bestMatch.index
+    }
+  }
+
+  // 7. Jointly resolve Person Name & Company using typography, email clues, and designation proximity.
+  if (fields.fullName === '' || fields.company === '') {
+    const { nameIndex, companyIndex } = resolveNameAndCompany(
+      lines,
+      fields,
+      designationLineIndex,
+      designationsList,
+    )
+
+    if (fields.fullName === '' && nameIndex !== -1) {
       const cleaned = stripCredentials(collapse(lines[nameIndex].text))
       const parts = tokens(cleaned).filter(
         (part) => !HONORIFICS.has(normalizeToken(part)),
@@ -884,6 +1167,11 @@ export function parseContactText(rawText: string): ParsedContact {
         fields.lastName = parts[parts.length - 1].replace(/\.$/, '')
       }
     }
+
+    if (fields.company === '' && companyIndex !== -1) {
+      assign('company', lines[companyIndex].text)
+      lines[companyIndex].consumed = true
+    }
   }
 
   if (fields.firstName === '' || fields.lastName === '') {
@@ -893,55 +1181,12 @@ export function parseContactText(rawText: string): ParsedContact {
     if (fields.lastName === '') fields.lastName = derived.lastName
   }
 
-  // 7. Company: legal/business suffixes first, then an all-caps line fallback.
-  if (fields.company === '') {
-    const companyIndex = findByTokens(lines, COMPANY_TOKENS)
-
-    if (companyIndex !== -1) {
-      assign('company', lines[companyIndex].text)
-      lines[companyIndex].consumed = true
-    } else {
-      const upperIndex = lines.findIndex(
-        (line) =>
-          !line.consumed &&
-          !GSTIN_PATTERN.test(line.text) &&
-          !CIN_PATTERN.test(line.text) &&
-          looksLikeAllCapsLine(line.text),
-      )
-
-      if (upperIndex !== -1) {
-        assign('company', lines[upperIndex].text)
-        lines[upperIndex].consumed = true
-      }
-    }
-  }
-
-  // 8. Designation and department.
-  if (fields.designation === '') {
-    const roleIndex = findByTokens(lines, DESIGNATION_TOKENS)
-
-    if (roleIndex !== -1) {
-      const line = lines[roleIndex]
-      const text = collapse(line.text)
-      const deptMatch = /(?:department|dept\.?)\s*[:-]?\s*(.+)$/i.exec(text)
-
-      if (deptMatch !== null) {
-        assign('designation', text.slice(0, deptMatch.index))
-        assign('department', deptMatch[1])
-      } else {
-        assign('designation', text)
-      }
-
-      line.consumed = true
-    }
-  }
-
+  // 8. Standalone Department line.
   if (fields.department === '') {
     const deptIndex = lines.findIndex((line) => {
       if (line.consumed) return false
 
       const parts = tokens(line.text)
-
       if (parts.length === 0 || parts.length > 4) return false
       if (/\d/.test(line.text)) return false
 
@@ -960,7 +1205,6 @@ export function parseContactText(rawText: string): ParsedContact {
       if (line.consumed) continue
 
       const phrase = extractPhrase(line.text, COUNTRY_NAMES)
-
       if (phrase !== null) {
         assign('country', phrase.match, false)
         removeMatch(line, phrase.index, phrase.length)
@@ -968,7 +1212,6 @@ export function parseContactText(rawText: string): ParsedContact {
       }
 
       const code = extractUppercaseToken(line.text, COUNTRY_CODES)
-
       if (code !== null) {
         assign('country', code.match, false)
         removeMatch(line, code.index, code.length)
@@ -982,7 +1225,6 @@ export function parseContactText(rawText: string): ParsedContact {
       if (line.consumed) continue
 
       const code = extractUppercaseToken(line.text, US_STATE_CODES)
-
       if (code !== null) {
         assign('state', code.match, false)
         removeMatch(line, code.index, code.length)
@@ -990,7 +1232,6 @@ export function parseContactText(rawText: string): ParsedContact {
       }
 
       const phrase = extractPhrase(line.text, REGION_NAMES)
-
       if (phrase !== null) {
         assign('state', phrase.match, false)
         removeMatch(line, phrase.index, phrase.length)
@@ -1005,7 +1246,6 @@ export function parseContactText(rawText: string): ParsedContact {
     for (const line of lines) {
       if (line.consumed) continue
 
-      // Check known major cities first if the line has city + state/postcode.
       const cityHit = extractPhrase(line.text, MAJOR_CITIES)
       if (cityHit !== null) {
         assign('city', cityHit.match, false)
@@ -1046,7 +1286,6 @@ export function parseContactText(rawText: string): ParsedContact {
       if (cityIndex < 0) continue
 
       const cityCandidate = stripPostcode(segments[cityIndex])
-
       if (!/[\p{L}]{2}/u.test(cityCandidate)) continue
 
       assign('city', cityCandidate)
@@ -1108,7 +1347,7 @@ export function parseContactText(rawText: string): ParsedContact {
     }
   }
 
-  // 10. Anything left over is extra card text (e.g. GSTIN, tagline), surfaced as notes.
+  // 10. Remaining extra text (e.g. GSTIN, tagline) goes into notes.
   const leftover = lines
     .filter((line) => !line.consumed)
     .map((line) => collapse(line.text))
@@ -1120,7 +1359,11 @@ export function parseContactText(rawText: string): ParsedContact {
 
   fields.notes = truncateToCodePoints(fields.notes, MAX_NOTES_LENGTH)
 
-  return { fields, diagnostics: buildDiagnostics(fields) }
+  return {
+    fields,
+    diagnostics: buildDiagnostics(fields),
+    matchedDesignation,
+  }
 }
 
 function buildDiagnostics(fields: ContactFields): string[] {

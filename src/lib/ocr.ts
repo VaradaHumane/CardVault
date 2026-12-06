@@ -52,12 +52,25 @@ export interface OcrProgress {
   label: string
 }
 
+export interface OcrLineInfo {
+  text: string
+  confidence: number
+  x0: number
+  y0: number
+  x1: number
+  y1: number
+  height: number
+  blockIndex: number
+}
+
 export interface OcrOutput {
   text: string
   /** Tesseract confidence, 0-100. Null when the engine did not report one. */
   confidence: number | null
   /** Whether inverted polarity was used for a dark card. */
   inverted?: boolean
+  /** Line geometry from Tesseract blocks, used for font-size/layout parsing. */
+  lines?: OcrLineInfo[]
 }
 
 export const OCR_LANGUAGE = 'eng'
@@ -241,7 +254,43 @@ export async function runOcr(
   return runSmartOcr(image, { enhanceMode: 'standard', language: 'eng' }, onProgress)
 }
 
-function scoreOcrCandidate(text: string, confidence: number | null): number {
+function extractLinesFromPage(page: Tesseract.Page): OcrLineInfo[] {
+  if (!Array.isArray(page.blocks)) return []
+
+  const extracted: OcrLineInfo[] = []
+  page.blocks.forEach((block, blockIndex) => {
+    for (const para of block.paragraphs ?? []) {
+      for (const line of para.lines ?? []) {
+        const text = (line.text ?? '').replace(/\s+/g, ' ').trim()
+        if (text === '') continue
+
+        const alnumCount = (text.match(/[\p{L}\p{N}]/gu) ?? []).length
+        if (alnumCount < 2 && line.confidence < 60) continue
+        if (line.confidence < 18 && alnumCount < 4) continue
+
+        const height = Math.max(1, line.bbox.y1 - line.bbox.y0)
+        extracted.push({
+          text,
+          confidence: line.confidence,
+          x0: line.bbox.x0,
+          y0: line.bbox.y0,
+          x1: line.bbox.x1,
+          y1: line.bbox.y1,
+          height,
+          blockIndex,
+        })
+      }
+    }
+  })
+
+  return extracted
+}
+
+function scoreOcrCandidate(
+  text: string,
+  confidence: number | null,
+  lines: OcrLineInfo[],
+): number {
   const compact = text.replace(/\s+/g, '')
   if (compact.length === 0) return -1
 
@@ -249,37 +298,47 @@ function scoreOcrCandidate(text: string, confidence: number | null): number {
   const hasEmail = /@/.test(text) ? 20 : 0
   const hasDigits = /\d{7,}/.test(text.replace(/[\s.-]/g, '')) ? 15 : 0
   const readableWords = (text.match(/[\p{L}]{3,}/gu) ?? []).length
-  const wordBonus = Math.min(25, readableWords * 3)
+  const wordBonus = Math.min(30, readableWords * 3)
+  const lineBonus = Math.min(20, lines.length * 3)
 
-  return conf + hasEmail + hasDigits + wordBonus
+  return conf + hasEmail + hasDigits + wordBonus + lineBonus
 }
 
 async function recognizeWithMode(
   worker: Tesseract.Worker,
   canvas: HTMLCanvasElement,
   psm: Tesseract.PSM,
-): Promise<{ text: string; confidence: number | null }> {
+): Promise<{ text: string; confidence: number | null; lines: OcrLineInfo[] }> {
   await worker.setParameters({
     tessedit_pageseg_mode: psm,
     user_defined_dpi: OCR_USER_DEFINED_DPI,
     preserve_interword_spaces: OCR_PRESERVE_SPACES,
   })
-  const result = await worker.recognize(canvas)
+  const result = await worker.recognize(canvas, undefined, {
+    text: true,
+    blocks: true,
+  })
   const confidence =
     typeof result.data.confidence === 'number' &&
     Number.isFinite(result.data.confidence)
       ? result.data.confidence
       : null
+  const lines = extractLinesFromPage(result.data)
+  const reconstructed =
+    lines.length > 0
+      ? lines.map((line) => line.text).join('\n')
+      : (result.data.text ?? '')
 
-  return { text: result.data.text ?? '', confidence }
+  return { text: reconstructed, confidence, lines }
 }
 
 /**
  * Multi-pass OCR for real-world business cards:
- * - Enhances contrast and strips paper tint / shadows.
- * - Automatically detects dark/black cards and inverts them for Tesseract.
- * - When auto mode sees low confidence or sparse text, retries inverted polarity
- *   and sparse-text segmentation, returning whichever pass reads best.
+ * - Removes lighting shadows on light cards and inverts dark/metallic cards.
+ * - Captures per-line bounding boxes (`blocks: true`) so font height and
+ *   column layout inform person name vs company detection.
+ * - Automatically checks `PSM.SPARSE_TEXT` and inverted contrast when the first
+ *   pass looks weak, returning whichever pass reads best.
  */
 export async function runSmartOcr(
   image: HTMLCanvasElement,
@@ -312,39 +371,61 @@ export async function runSmartOcr(
     const primary = await recognizeWithMode(worker, primaryCanvas, OCR_PAGE_SEGMENTATION)
 
     let best: OcrOutput = { ...primary, inverted: primaryInvert }
-    let bestScore = scoreOcrCandidate(primary.text, primary.confidence)
+    let bestScore = scoreOcrCandidate(primary.text, primary.confidence, primary.lines)
 
     const looksWeak =
-      (primary.confidence ?? 0) < 55 || primary.text.replace(/\s+/g, '').length < 24
+      (primary.confidence ?? 0) < 68 ||
+      primary.lines.length < 3 ||
+      primary.text.replace(/\s+/g, '').length < 28
 
-    if (enhanceMode === 'auto' && looksWeak) {
+    if (looksWeak) {
       report({
         stage: 'recognizing',
-        progress: 0.85,
-        label: 'Checking alternate contrast for tricky card',
+        progress: 0.8,
+        label: 'Checking multi-column & alternate contrast',
       })
 
-      const altInvert = !primaryInvert
-      const altCanvas = createEnhancedOcrCanvas(image, { invert: altInvert })
-      const altPass = await recognizeWithMode(worker, altCanvas, OCR_PAGE_SEGMENTATION)
-      const altScore = scoreOcrCandidate(altPass.text, altPass.confidence)
+      const sparsePrimary = await recognizeWithMode(
+        worker,
+        primaryCanvas,
+        Tesseract.PSM.SPARSE_TEXT,
+      )
+      const sparseScore = scoreOcrCandidate(
+        sparsePrimary.text,
+        sparsePrimary.confidence,
+        sparsePrimary.lines,
+      )
 
-      if (altScore > bestScore + 5) {
-        best = { ...altPass, inverted: altInvert }
-        bestScore = altScore
+      if (sparseScore > bestScore + 4) {
+        best = { ...sparsePrimary, inverted: primaryInvert }
+        bestScore = sparseScore
       }
 
-      if ((best.confidence ?? 0) < 55) {
-        const sparseCanvas = best.inverted ? altCanvas : primaryCanvas
-        const sparsePass = await recognizeWithMode(
-          worker,
-          sparseCanvas,
-          Tesseract.PSM.SPARSE_TEXT,
-        )
-        const sparseScore = scoreOcrCandidate(sparsePass.text, sparsePass.confidence)
+      if (enhanceMode === 'auto' && ((best.confidence ?? 0) < 62 || best.text.length < 28)) {
+        const altInvert = !primaryInvert
+        const altCanvas = createEnhancedOcrCanvas(image, { invert: altInvert })
+        const altPass = await recognizeWithMode(worker, altCanvas, OCR_PAGE_SEGMENTATION)
+        const altScore = scoreOcrCandidate(altPass.text, altPass.confidence, altPass.lines)
 
-        if (sparseScore > bestScore + 5) {
-          best = { ...sparsePass, inverted: best.inverted }
+        if (altScore > bestScore + 4) {
+          best = { ...altPass, inverted: altInvert }
+          bestScore = altScore
+        }
+
+        if ((best.confidence ?? 0) < 60) {
+          const altSparse = await recognizeWithMode(
+            worker,
+            altCanvas,
+            Tesseract.PSM.SPARSE_TEXT,
+          )
+          const altSparseScore = scoreOcrCandidate(
+            altSparse.text,
+            altSparse.confidence,
+            altSparse.lines,
+          )
+          if (altSparseScore > bestScore + 4) {
+            best = { ...altSparse, inverted: altInvert }
+          }
         }
       }
     }

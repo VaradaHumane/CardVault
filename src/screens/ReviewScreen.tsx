@@ -36,6 +36,8 @@ type ReviewScreenProps = {
   unreadable: boolean
   diagnostics: string[]
   initialFields: ContactFields
+  /** Canonical designation matched from the predefined/custom list, if any. */
+  matchedDesignation?: string | null
   /** True when a QR code on the card populated fields. */
   qrDetected?: boolean
   /** True when creating a contact manually without a card image. */
@@ -64,6 +66,7 @@ export function ReviewScreen({
   unreadable,
   diagnostics,
   initialFields,
+  matchedDesignation = null,
   qrDetected = false,
   manualMode = false,
   existingContacts = [],
@@ -172,6 +175,11 @@ export function ReviewScreen({
           >
             {Math.round(ocrConfidence)}% OCR match
           </span>
+          {matchedDesignation !== null && (
+            <span className="confidence-pill confidence-pill--ok">
+              Designation: {matchedDesignation}
+            </span>
+          )}
           {diagnostics.length > 0 && (
             <span className="review-meta-bar__note">
               {diagnostics.length} {diagnostics.length === 1 ? 'field' : 'fields'}{' '}
