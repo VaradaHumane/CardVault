@@ -118,6 +118,8 @@ function mergeQrAndOcr(
   return {
     fields: merged,
     matchedDesignation: ocrParsed.matchedDesignation ?? null,
+    matchedPrefix: ocrParsed.matchedPrefix ?? null,
+    matchedCredentials: ocrParsed.matchedCredentials ?? null,
     diagnostics: ocrParsed.diagnostics.filter((msg) => {
       if (msg.includes('No name') && merged.fullName !== '') return false
       if (msg.includes('No company') && merged.company !== '') return false
@@ -596,6 +598,8 @@ export function ScanScreen({
           diagnostics={parsed.diagnostics}
           initialFields={parsed.fields}
           matchedDesignation={parsed.matchedDesignation ?? null}
+          matchedPrefix={parsed.matchedPrefix ?? null}
+          matchedCredentials={parsed.matchedCredentials ?? null}
           qrDetected={qrDetected}
           manualMode={manualMode}
           existingContacts={existingContacts}

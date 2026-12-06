@@ -70,11 +70,13 @@ export function parseVcfText(rawVcf: string): ContactFields[] {
       if (propName === 'FN') {
         fields.fullName = unescapeVCardText(valueRaw)
       } else if (propName === 'N') {
-        const [family = '', given = '', additional = ''] = valueRaw
+        const [family = '', given = '', additional = '', prefix = '', suffix = ''] = valueRaw
           .split(';')
           .map(unescapeVCardText)
+        if (!fields.prefix && prefix) fields.prefix = prefix
         if (!fields.firstName && given) fields.firstName = given
         if (!fields.lastName && family) fields.lastName = family
+        if (!fields.credentials && suffix) fields.credentials = suffix
         if (!fields.fullName) {
           const joined = [given, additional, family].filter(Boolean).join(' ')
           if (joined) fields.fullName = joined

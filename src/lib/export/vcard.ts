@@ -207,8 +207,10 @@ export function contactToVCardLines(contact: Contact): VCardLine[] {
 
   const lines: VCardLine[] = []
 
+  const prefix = clean(fields.prefix)
   const first = clean(fields.firstName)
   const last = clean(fields.lastName)
+  const credentials = clean(fields.credentials)
   const company = clean(fields.company)
   const designation = clean(fields.designation)
   const department = clean(fields.department)
@@ -230,20 +232,23 @@ export function contactToVCardLines(contact: Contact): VCardLine[] {
   lines.push({ name: 'UID', value: escapeText(clean(contact.id)) })
 
   // FN is mandatory in 3.0. Fall back through the same chain the UI uses.
-  const displayName = clean(contactDisplayName(fields))
+  const baseDisplayName = clean(contactDisplayName(fields))
+  const displayWithPrefix =
+    baseDisplayName === ''
+      ? 'Unnamed contact'
+      : [prefix, baseDisplayName].filter(Boolean).join(' ')
+  const fullFormattedName =
+    credentials !== '' && baseDisplayName !== ''
+      ? `${displayWithPrefix}, ${credentials}`
+      : displayWithPrefix
 
   lines.push({
     name: 'FN',
-    value: escapeText(displayName === '' ? 'Unnamed contact' : displayName),
+    value: escapeText(fullFormattedName),
     ...UTF8,
   })
 
   // Structured name: Family;Given;Additional;Prefix;Suffix
-  //
-  // N is required by RFC 2426, so it is always emitted. When the contact only
-  // has a single free-text name -- which is the common case, because `fullName`
-  // is a first-class field -- it is split so importers that rebuild the contact
-  // from N still show a name rather than an empty entry.
   const fullName = clean(fields.fullName)
   const splitName = fullName === '' ? null : splitFullName(fullName)
 
@@ -253,8 +258,8 @@ export function contactToVCardLines(contact: Contact): VCardLine[] {
       last !== '' ? last : (splitName?.family ?? ''),
       first !== '' ? first : (splitName?.given ?? ''),
       '',
-      '',
-      '',
+      prefix,
+      credentials,
     ]),
     ...UTF8,
   })

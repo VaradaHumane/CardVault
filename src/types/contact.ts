@@ -15,9 +15,11 @@
 import { asText } from '../lib/text'
 
 export type ContactTextField =
+  | 'prefix'
   | 'firstName'
   | 'lastName'
   | 'fullName'
+  | 'credentials'
   | 'company'
   | 'designation'
   | 'department'
@@ -157,6 +159,14 @@ export interface ContactFieldDef {
  */
 export const CONTACT_FIELD_DEFS: readonly ContactFieldDef[] = [
   {
+    key: 'prefix',
+    label: 'Prefix',
+    group: 'name',
+    type: 'text',
+    autoComplete: 'honorific-prefix',
+    placeholder: 'Dr., Prof., CA, Adv.',
+  },
+  {
     key: 'firstName',
     label: 'First name',
     group: 'name',
@@ -179,6 +189,14 @@ export const CONTACT_FIELD_DEFS: readonly ContactFieldDef[] = [
     type: 'text',
     autoComplete: 'name',
     placeholder: 'Full name',
+  },
+  {
+    key: 'credentials',
+    label: 'Qualifications',
+    group: 'name',
+    type: 'text',
+    autoComplete: 'honorific-suffix',
+    placeholder: 'PhD, MSc, MBA, MD',
   },
   {
     key: 'company',

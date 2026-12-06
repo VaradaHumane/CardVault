@@ -1,6 +1,7 @@
 import { useRef, useState } from 'react'
 import { Callout } from '../components/Callout'
 import { DesignationsManager } from '../components/DesignationsManager'
+import { TitlesManager } from '../components/TitlesManager'
 import { DownloadIcon, UploadIcon } from '../components/Icon'
 import { InstallGuide } from '../components/InstallGuide'
 import { OfflineOcrStatus } from '../components/OfflineOcrStatus'
@@ -169,6 +170,13 @@ export function SettingsScreen({
           Designations list
         </h2>
         <DesignationsManager />
+      </section>
+
+      <section className="panel" aria-labelledby="titles-heading">
+        <h2 className="section-title" id="titles-heading">
+          Prefixes & qualifications
+        </h2>
+        <TitlesManager />
       </section>
 
       <section className="panel" aria-labelledby="install-heading">

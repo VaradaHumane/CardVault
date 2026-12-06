@@ -1,8 +1,8 @@
 export type ThemeMode = 'system' | 'light' | 'dark'
 
 const THEME_KEY = 'cardvault-theme'
-const LIGHT_THEME_COLOR = '#2f6f4e'
-const DARK_THEME_COLOR = '#1b241e'
+const LIGHT_THEME_COLOR = '#3e4fb8'
+const DARK_THEME_COLOR = '#15141c'
 
 export function getSavedTheme(): ThemeMode {
   try {

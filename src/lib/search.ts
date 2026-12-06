@@ -11,9 +11,11 @@ import type { Contact, ContactFields } from '../types/contact'
 
 /** Fields the search box looks in, in the order they are matched. */
 export const SEARCHABLE_KEYS = [
+  'prefix',
   'fullName',
   'firstName',
   'lastName',
+  'credentials',
   'company',
   'designation',
   'department',

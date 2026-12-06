@@ -409,6 +409,8 @@ export function Dashboard({
                 <ul className="contact-list">
                   {results.map((contact) => {
                     const name = contactDisplayName(contact.fields)
+                    const prefix = (contact.fields.prefix ?? '').trim()
+                    const credentials = (contact.fields.credentials ?? '').trim()
                     const role = contactDisplayRole(contact.fields)
                     const company = contact.fields.company.trim()
                     const subtitle = [role, company !== '' && company !== name ? company : '']
@@ -416,6 +418,10 @@ export function Dashboard({
                       .join(' · ')
                     const detail = contactDisplayDetail(contact.fields)
                     const label = name === '' ? 'Unnamed contact' : name
+                    const displayName =
+                      name === ''
+                        ? 'Unnamed contact'
+                        : `${[prefix, name].filter(Boolean).join(' ')}${credentials !== '' ? `, ${credentials}` : ''}`
                     const initials = contactInitials(contact.fields)
                     const isConfirming = confirmingId === contact.id
                     const isDeleting = deletingId === contact.id
@@ -441,7 +447,7 @@ export function Dashboard({
                             </span>
                             <span className="contact-list__body">
                               <span className="contact-list__title-line">
-                                <span className="contact-list__name">{label}</span>
+                                <span className="contact-list__name">{displayName}</span>
                                 {isFav && (
                                   <span
                                     className="contact-list__star-badge"

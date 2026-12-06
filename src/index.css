@@ -1,38 +1,38 @@
 :root {
-  --bg: #f6efe3;
-  --surface: #fffdf9;
-  --surface-sunken: #f1e9db;
-  --border: #e6dbc8;
-  --border-strong: #d5c5ab;
+  --bg: #f5f4f8;
+  --surface: #fdfcfe;
+  --surface-sunken: #eceaf3;
+  --border: #ddd9ea;
+  --border-strong: #c8c2db;
 
-  --text: #241f18;
-  --text-muted: #6c6254;
+  --text: #1e1c2b;
+  --text-muted: #5e5a72;
 
-  --accent: #2f6f4e;
-  --accent-strong: #245a40;
-  --accent-tint: #e7f0e9;
+  --accent: #3e4fb8;
+  --accent-strong: #2f3e9e;
+  --accent-tint: #eaecf9;
   --accent-contrast: #ffffff;
-  --accent-border: #b9d3c3;
+  --accent-border: #c0c6ee;
 
-  /* Warm, muted status colours that sit inside the beige palette. */
-  --warning-bg: #fbf1de;
-  --warning-border: #e6d3ab;
-  --warning-text: #8a6320;
+  /* Warm, muted status colours balanced against the slate-indigo palette. */
+  --warning-bg: #fbf2df;
+  --warning-border: #e5d2aa;
+  --warning-text: #855d1c;
 
-  --error-bg: #f9e8e3;
-  --error-border: #e6c3b8;
-  --error-text: #9c3f2b;
+  --error-bg: #fae9e7;
+  --error-border: #e5c2bd;
+  --error-text: #a13a31;
 
   --radius-sm: 10px;
   --radius-md: 14px;
   --radius-lg: 20px;
   --radius-pill: 999px;
 
-  --shadow-sm: 0 1px 2px rgba(74, 58, 32, 0.06), 0 1px 3px rgba(74, 58, 32, 0.04);
-  --shadow-md: 0 12px 28px -12px rgba(74, 58, 32, 0.28);
+  --shadow-sm: 0 1px 2px rgba(30, 28, 43, 0.06), 0 1px 3px rgba(30, 28, 43, 0.04);
+  --shadow-md: 0 12px 28px -12px rgba(36, 38, 74, 0.24);
 
   --star-color: #d98218;
-  --badge-photo-bg: #eef4f0;
+  --badge-photo-bg: #eaecf9;
 
   --nav-height: 4rem;
   --content-width: 46rem;
@@ -54,66 +54,66 @@
 
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme='light']) {
-    --bg: #171411;
-    --surface: #211d18;
-    --surface-sunken: #2a241e;
-    --border: #3a3229;
-    --border-strong: #4e4438;
+    --bg: #15141c;
+    --surface: #1e1c27;
+    --surface-sunken: #272433;
+    --border: #363246;
+    --border-strong: #4b4560;
 
-    --text: #f3ece2;
-    --text-muted: #b4a898;
+    --text: #f0edf7;
+    --text-muted: #b2adc4;
 
-    --accent: #4ca375;
-    --accent-strong: #5cb886;
-    --accent-tint: #20352a;
-    --accent-contrast: #0f1b14;
-    --accent-border: #355946;
+    --accent: #7e8ef2;
+    --accent-strong: #95a3f7;
+    --accent-tint: #252742;
+    --accent-contrast: #11101a;
+    --accent-border: #3f4575;
 
-    --warning-bg: #322715;
-    --warning-border: #604922;
+    --warning-bg: #312716;
+    --warning-border: #5e4923;
     --warning-text: #f0be67;
 
-    --error-bg: #381e1a;
-    --error-border: #6f352b;
-    --error-text: #f28d79;
+    --error-bg: #371e20;
+    --error-border: #6d3438;
+    --error-text: #f28c88;
 
-    --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.28);
-    --shadow-md: 0 14px 32px -12px rgba(0, 0, 0, 0.55);
+    --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.3);
+    --shadow-md: 0 14px 32px -12px rgba(0, 0, 0, 0.58);
 
     --star-color: #f0ab43;
-    --badge-photo-bg: #20352a;
+    --badge-photo-bg: #252742;
   }
 }
 
 :root[data-theme='dark'] {
-  --bg: #171411;
-  --surface: #211d18;
-  --surface-sunken: #2a241e;
-  --border: #3a3229;
-  --border-strong: #4e4438;
+  --bg: #15141c;
+  --surface: #1e1c27;
+  --surface-sunken: #272433;
+  --border: #363246;
+  --border-strong: #4b4560;
 
-  --text: #f3ece2;
-  --text-muted: #b4a898;
+  --text: #f0edf7;
+  --text-muted: #b2adc4;
 
-  --accent: #4ca375;
-  --accent-strong: #5cb886;
-  --accent-tint: #20352a;
-  --accent-contrast: #0f1b14;
-  --accent-border: #355946;
+  --accent: #7e8ef2;
+  --accent-strong: #95a3f7;
+  --accent-tint: #252742;
+  --accent-contrast: #11101a;
+  --accent-border: #3f4575;
 
-  --warning-bg: #322715;
-  --warning-border: #604922;
+  --warning-bg: #312716;
+  --warning-border: #5e4923;
   --warning-text: #f0be67;
 
-  --error-bg: #381e1a;
-  --error-border: #6f352b;
-  --error-text: #f28d79;
+  --error-bg: #371e20;
+  --error-border: #6d3438;
+  --error-text: #f28c88;
 
-  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.28);
-  --shadow-md: 0 14px 32px -12px rgba(0, 0, 0, 0.55);
+  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.3);
+  --shadow-md: 0 14px 32px -12px rgba(0, 0, 0, 0.58);
 
   --star-color: #f0ab43;
-  --badge-photo-bg: #20352a;
+  --badge-photo-bg: #252742;
 }
 
 *,
@@ -163,7 +163,7 @@ button,
 summary,
 label {
   /* Removes the default translucent overlay Android Chrome paints over every
-     tap, which sits badly on the beige/green surfaces. */
+     tap, which sits badly on tinted surfaces. */
   -webkit-tap-highlight-color: transparent;
   /* Drops the up-to-300ms tap delay and stops a rapid double tap on a control
      from zooming the page on iOS. */

@@ -38,6 +38,10 @@ type ReviewScreenProps = {
   initialFields: ContactFields
   /** Canonical designation matched from the predefined/custom list, if any. */
   matchedDesignation?: string | null
+  /** Prefix extracted from the card (e.g. Dr., Prof.), if any. */
+  matchedPrefix?: string | null
+  /** Academic/professional qualifications extracted from the card (e.g. PhD, MSc), if any. */
+  matchedCredentials?: string | null
   /** True when a QR code on the card populated fields. */
   qrDetected?: boolean
   /** True when creating a contact manually without a card image. */
@@ -67,6 +71,8 @@ export function ReviewScreen({
   diagnostics,
   initialFields,
   matchedDesignation = null,
+  matchedPrefix = null,
+  matchedCredentials = null,
   qrDetected = false,
   manualMode = false,
   existingContacts = [],
@@ -178,6 +184,16 @@ export function ReviewScreen({
           {matchedDesignation !== null && (
             <span className="confidence-pill confidence-pill--ok">
               Designation: {matchedDesignation}
+            </span>
+          )}
+          {matchedPrefix !== null && (
+            <span className="confidence-pill confidence-pill--ok">
+              Prefix: {matchedPrefix}
+            </span>
+          )}
+          {matchedCredentials !== null && (
+            <span className="confidence-pill confidence-pill--ok">
+              Qualifications: {matchedCredentials}
             </span>
           )}
           {diagnostics.length > 0 && (

@@ -70,7 +70,7 @@ export interface ExcelJsModule {
   Workbook: new () => WorkbookLike
 }
 
-export const HEADER_FILL = 'FFEFF4E9'
+export const HEADER_FILL = 'FFEAECF9'
 export const SELECTED_CONTACTS_SHEET = 'Selected Contacts'
 
 /* -------------------------------------------------------------------------- */

@@ -131,7 +131,13 @@ export function ContactDetailScreen({
   }, [confirmingDelete])
 
   const name = contactDisplayName(contact.fields)
+  const prefix = asText(contact.fields.prefix).trim()
+  const credentials = asText(contact.fields.credentials).trim()
   const title = name === '' ? 'Unnamed contact' : name
+  const displayTitle =
+    name === ''
+      ? 'Unnamed contact'
+      : `${[prefix, name].filter(Boolean).join(' ')}${credentials !== '' ? `, ${credentials}` : ''}`
   const role = contactDisplayRole(contact.fields)
   const company = asText(contact.fields.company).trim()
   const subtitle = [role, company !== '' && company !== name ? company : '']
@@ -250,7 +256,7 @@ export function ContactDetailScreen({
           </span>
           <div className="detail-hero__info">
             <h1 className="screen__heading" ref={headingRef} tabIndex={-1}>
-              {title}
+              {displayTitle}
             </h1>
             {subtitle !== '' && <p className="detail-hero__subtitle">{subtitle}</p>}
             <p className="screen__lede">

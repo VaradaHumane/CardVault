@@ -1,5 +1,6 @@
 import { useId, useMemo } from 'react'
 import { getAllDesignations } from '../lib/designations'
+import { getAllCredentials, getAllPrefixes } from '../lib/titles'
 import type { ContactFieldDef, ContactIssue } from '../types/contact'
 import './FormField.css'
 
@@ -29,11 +30,16 @@ type FormFieldProps = {
 export function FormField({ def, value, onChange, issues, submitted = false }: FormFieldProps) {
   const id = useId()
   const issuesId = `${id}-issues`
-  const listId = def.key === 'designation' ? `${id}-designations` : undefined
-  const designationOptions = useMemo(
-    () => (def.key === 'designation' ? getAllDesignations() : []),
-    [def.key],
-  )
+  const listId =
+    def.key === 'designation' || def.key === 'prefix' || def.key === 'credentials'
+      ? `${id}-${def.key}`
+      : undefined
+  const autocompleteOptions = useMemo(() => {
+    if (def.key === 'designation') return getAllDesignations()
+    if (def.key === 'prefix') return getAllPrefixes()
+    if (def.key === 'credentials') return getAllCredentials()
+    return []
+  }, [def.key])
   const hasIssues = issues.length > 0
   const showInvalid = submitted
 
@@ -79,7 +85,7 @@ export function FormField({ def, value, onChange, issues, submitted = false }: F
           />
           {listId !== undefined && (
             <datalist id={listId}>
-              {designationOptions.map((item) => (
+              {autocompleteOptions.map((item) => (
                 <option key={item} value={item} />
               ))}
             </datalist>

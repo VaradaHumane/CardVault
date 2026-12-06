@@ -18,9 +18,9 @@ const HERE = dirname(fileURLToPath(import.meta.url))
 const OUT = resolve(HERE, '../public/icons')
 
 // Matches --bg and --accent in src/index.css so the installed app keeps the
-// existing beige and green identity.
-const BEIGE = [246, 239, 227]
-const GREEN = [47, 111, 78]
+// warm pearl-slate and soothing royal indigo identity.
+const BEIGE = [245, 244, 248]
+const GREEN = [62, 79, 184]
 
 /** 4x supersampling, so the rounded corners and bars land cleanly. */
 const SAMPLES = 4

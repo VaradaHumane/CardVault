@@ -5,9 +5,18 @@ import {
   saveCustomDesignations,
 } from '../../src/lib/designations'
 import { findDuplicateContacts } from '../../src/lib/duplicates'
+import { contactToVCard } from '../../src/lib/export/vcard'
 import type { OcrLineInfo } from '../../src/lib/ocr'
 import { parseContactText } from '../../src/lib/parseContact'
 import { parseQrPayload, parseVcfText } from '../../src/lib/qr'
+import {
+  extractTitlesFromLine,
+  getCustomCredentials,
+  getCustomPrefixes,
+  matchStandaloneCredentialsLine,
+  saveCustomCredentials,
+  saveCustomPrefixes,
+} from '../../src/lib/titles'
 import { emptyContactFields, suggestWebsiteFromEmail } from '../../src/types/contact'
 import { assertEqual, assertTrue, run } from '../helpers/harness'
 
@@ -235,5 +244,73 @@ export default async function runCardParsingSuite(): Promise<void> {
     assertEqual(res2.fields.fullName, 'Ananya Verma', 'big-font person at top')
     assertEqual(res2.fields.designation, 'Deputy General Manager', 'DGM designation')
     assertEqual(res2.fields.company, 'NovaTech', 'single-word company at bottom matched via domain')
+  })
+
+  await run('extracts prefixes, qualifications, and standalone degree lines + vCard mapping', () => {
+    const inline = extractTitlesFromLine('Dr. Kavita Rao, PhD, MSc')
+    assertEqual(inline.prefixes.join(' '), 'Dr.', 'Dr. prefix extracted')
+    assertEqual(inline.credentials.join(', '), 'PhD, MSc', 'PhD and MSc extracted')
+    assertEqual(inline.cleanName, 'Kavita Rao', 'clean person name left')
+
+    const doctorate = extractTitlesFromLine('Prof. Vikram Menon, Doctorate')
+    assertEqual(doctorate.prefixes.join(' '), 'Prof.', 'Prof. extracted')
+    assertEqual(doctorate.credentials.join(', '), 'Doctorate', 'Doctorate extracted')
+    assertEqual(doctorate.cleanName, 'Vikram Menon', 'clean professor name')
+
+    const standalone1 = matchStandaloneCredentialsLine('MBBS, MD')
+    assertEqual(standalone1?.join(', '), 'MBBS, MD', 'standalone MBBS, MD matched')
+
+    const standalone2 = matchStandaloneCredentialsLine('M.Sc., Ph.D.')
+    assertEqual(standalone2?.join(', '), 'MSc, PhD', 'standalone M.Sc., Ph.D. canonicalized')
+
+    const prevPrefixes = getCustomPrefixes()
+    const prevCreds = getCustomCredentials()
+    try {
+      saveCustomPrefixes(['Brig.'])
+      saveCustomCredentials(['D.Phil.'])
+
+      const customInline = extractTitlesFromLine('Brig. Arjun Singh, D.Phil.')
+      assertEqual(customInline.prefixes.join(' '), 'Brig.', 'custom prefix extracted')
+      assertEqual(customInline.credentials.join(', '), 'D.Phil.', 'custom credential extracted')
+      assertEqual(customInline.cleanName, 'Arjun Singh', 'custom name cleaned')
+
+      const parsed = parseContactText(
+        [
+          'Dr. Neha Kulkarni',
+          'M.Sc., Ph.D.',
+          'Associate Professor',
+          'BioGenome Labs Pvt. Ltd.',
+          '+91 98450 11223',
+          'neha@biogenome.in',
+        ].join('\n'),
+      )
+      assertEqual(parsed.fields.prefix, 'Dr.', 'parsed prefix')
+      assertEqual(parsed.fields.fullName, 'Neha Kulkarni', 'parsed clean name')
+      assertEqual(parsed.fields.credentials, 'MSc, PhD', 'parsed standalone credentials below name')
+      assertEqual(parsed.matchedPrefix, 'Dr.', 'matchedPrefix reported')
+      assertEqual(parsed.matchedCredentials, 'MSc, PhD', 'matchedCredentials reported')
+      assertEqual(parsed.fields.designation, 'Associate Professor', 'designation intact')
+      assertEqual(parsed.fields.company, 'BioGenome Labs Pvt. Ltd.', 'company intact')
+
+      const contact = createContact({
+        fields: parsed.fields,
+        ocr: { rawText: '', confidence: null, processedAt: '' },
+        sourceImage: null,
+      })
+      const vcard = contactToVCard(contact)
+      assertTrue(
+        vcard.includes('FN;CHARSET=UTF-8:Dr. Neha Kulkarni\\, MSc\\, PhD') ||
+          vcard.includes('FN;CHARSET=UTF-8:Dr. Neha Kulkarni, MSc, PhD'),
+        'vCard FN includes prefix and credentials',
+      )
+      assertTrue(
+        vcard.includes('N;CHARSET=UTF-8:Kulkarni;Neha;;Dr.;MSc\\, PhD') ||
+          vcard.includes('N;CHARSET=UTF-8:Kulkarni;Neha;;Dr.;MSc, PhD'),
+        'vCard N places prefix and credentials in 4th and 5th components',
+      )
+    } finally {
+      saveCustomPrefixes(prevPrefixes)
+      saveCustomCredentials(prevCreds)
+    }
   })
 }

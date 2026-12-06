@@ -24,9 +24,9 @@ import { VitePWA } from 'vite-plugin-pwa'
  * apex and inside a sub-directory.
  */
 
-// Beige background and green accent, matching --bg / --accent in src/index.css.
-const THEME_COLOR = '#2f6f4e'
-const BACKGROUND_COLOR = '#f6efe3'
+// Warm pearl-slate background and soothing royal indigo accent, matching --bg / --accent in src/index.css.
+const THEME_COLOR = '#3e4fb8'
+const BACKGROUND_COLOR = '#f5f4f8'
 
 /**
  * Where the app is served from.

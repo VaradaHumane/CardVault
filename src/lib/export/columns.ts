@@ -17,9 +17,11 @@ import { CONTACT_FIELD_DEFS } from '../../types/contact'
 
 /** Column order for the exported workbook. */
 const EXPORT_FIELD_ORDER = [
+  'prefix',
   'firstName',
   'lastName',
   'fullName',
+  'credentials',
   'company',
   'designation',
   'department',
@@ -42,9 +44,11 @@ const EXPORT_FIELD_ORDER = [
  * without deciding how it appears in the spreadsheet.
  */
 const EXPORT_HEADINGS = {
+  prefix: 'Prefix',
   firstName: 'First Name',
   lastName: 'Last Name',
   fullName: 'Full Name',
+  credentials: 'Qualifications',
   company: 'Company',
   designation: 'Designation',
   department: 'Department',
@@ -74,9 +78,11 @@ export interface ExcelColumn {
 
 /** Widths chosen per column so nothing important is truncated or over-wide. */
 const FIELD_WIDTHS: Record<ContactTextField, number> = {
+  prefix: 10,
   firstName: 14,
   lastName: 16,
   fullName: 24,
+  credentials: 18,
   company: 28,
   designation: 22,
   department: 20,

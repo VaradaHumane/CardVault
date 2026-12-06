@@ -3,6 +3,12 @@ import { emptyContactFields } from '../types/contact'
 import { getAllDesignations, matchDesignationInLine } from './designations'
 import type { OcrLineInfo } from './ocr'
 import { asText, truncateToCodePoints } from './text'
+import {
+  extractTitlesFromLine,
+  getAllCredentials,
+  getAllPrefixes,
+  matchStandaloneCredentialsLine,
+} from './titles'
 
 /**
  * Layout-aware deterministic OCR text parser.
@@ -20,6 +26,10 @@ export interface ParsedContact {
   diagnostics: string[]
   /** Canonical designation matched from the predefined/custom designations list, if any. */
   matchedDesignation?: string | null
+  /** Canonical prefix matched from the predefined/custom prefixes list, if any. */
+  matchedPrefix?: string | null
+  /** Canonical qualifications matched from the predefined/custom credentials list, if any. */
+  matchedCredentials?: string | null
 }
 
 const EMAIL_PATTERN =
@@ -61,6 +71,15 @@ const FIELD_LABELS: Record<string, ContactTextField> = {
   name: 'fullName',
   fullname: 'fullName',
   contactname: 'fullName',
+  prefix: 'prefix',
+  salutation: 'prefix',
+  'title prefix': 'prefix',
+  qualifications: 'credentials',
+  qualification: 'credentials',
+  credentials: 'credentials',
+  credential: 'credentials',
+  degree: 'credentials',
+  degrees: 'credentials',
   nom: 'fullName',
   nombre: 'fullName',
   nome: 'fullName',
@@ -179,11 +198,6 @@ const ALTERNATE_PHONE_SHORT_LABELS = new Set([
 const HONORIFICS = new Set([
   'mr', 'mrs', 'ms', 'miss', 'mx', 'dr', 'prof', 'sir', 'madam',
   'shri', 'smt', 'kumari', 'adv', 'er', 'ar', 'ca', 'cs',
-])
-
-const CREDENTIAL_TOKENS = new Set([
-  'phd', 'mba', 'md', 'cpa', 'pmp', 'esq', 'cfa', 'llb', 'llm',
-  'be', 'btech', 'mtech', 'mbbs', 'bds', 'ca', 'cs', 'fcma', 'fcs',
 ])
 
 /** Strong legal/corporate suffixes. */
@@ -534,20 +548,15 @@ function assignPhone(
   }
 }
 
-function stripCredentials(text: string): string {
-  const parts = collapse(text).split(',').map((p) => p.trim()).filter(Boolean)
-  if (parts.length > 1) {
-    const tailWords = tokens(parts[parts.length - 1]).map(normalizeToken)
-    if (tailWords.length > 0 && tailWords.every((w) => CREDENTIAL_TOKENS.has(w))) {
-      return parts.slice(0, -1).join(', ')
-    }
-  }
-  return text
-}
+function looksLikeNameShape(
+  rawText: string,
+  prefixesList: readonly string[],
+  credentialsList: readonly string[],
+): boolean {
+  const extracted = extractTitlesFromLine(rawText, prefixesList, credentialsList)
+  const text = extracted.cleanName
 
-function looksLikeNameShape(rawText: string): boolean {
-  const text = stripCredentials(rawText)
-
+  if (text === '') return false
   if (/\d/.test(text)) return false
   if (/[@&]/.test(text)) return false
   if (GSTIN_PATTERN.test(text) || CIN_PATTERN.test(text)) return false
@@ -556,15 +565,7 @@ function looksLikeNameShape(rawText: string): boolean {
   if (URL_PATTERN.test(text)) return false
   URL_PATTERN.lastIndex = 0
 
-  const parts = tokens(text)
-
-  if (parts.length < 2 || parts.length > 5) return false
-
-  const meaningful = parts.filter(
-    (part) =>
-      !HONORIFICS.has(normalizeToken(part)) &&
-      !CREDENTIAL_TOKENS.has(normalizeToken(part)),
-  )
+  const meaningful = tokens(text)
 
   if (meaningful.length < 2 || meaningful.length > 4) return false
 
@@ -582,15 +583,16 @@ function looksLikeNameShape(rawText: string): boolean {
   )
 }
 
-function splitFullName(fullName: string): {
+function splitFullName(
+  fullName: string,
+  prefixesList: readonly string[] = getAllPrefixes(),
+  credentialsList: readonly string[] = getAllCredentials(),
+): {
   firstName: string
   lastName: string
 } {
-  const parts = tokens(stripCredentials(fullName)).filter(
-    (part) =>
-      !HONORIFICS.has(normalizeToken(part)) &&
-      !CREDENTIAL_TOKENS.has(normalizeToken(part)),
-  )
+  const extracted = extractTitlesFromLine(fullName, prefixesList, credentialsList)
+  const parts = tokens(extracted.cleanName)
 
   if (parts.length < 2) return { firstName: '', lastName: '' }
 
@@ -708,7 +710,12 @@ function matchesDomainHint(lineText: string, domainRoots: string[]): boolean {
   })
 }
 
-function matchesEmailLocalPart(lineText: string, email: string): boolean {
+function matchesEmailLocalPart(
+  lineText: string,
+  email: string,
+  prefixesList: readonly string[],
+  credentialsList: readonly string[],
+): boolean {
   if (!email.includes('@')) return false
   const local = email.split('@')[0].toLowerCase().replace(/[^a-z]/g, '')
   if (local.length < 3) return false
@@ -716,9 +723,10 @@ function matchesEmailLocalPart(lineText: string, email: string): boolean {
     return false
   }
 
-  const nameWords = tokens(stripCredentials(lineText))
+  const extracted = extractTitlesFromLine(lineText, prefixesList, credentialsList)
+  const nameWords = tokens(extracted.cleanName)
     .map(normalizeToken)
-    .filter((w) => w.length >= 3 && !HONORIFICS.has(w))
+    .filter((w) => w.length >= 3)
 
   return nameWords.some((w) => local.includes(w))
 }
@@ -763,7 +771,10 @@ function resolveNameAndCompany(
   lines: WorkLine[],
   fields: ContactFields,
   designationIndex: number,
+  credentialsIndex: number,
   designationsList: readonly string[],
+  prefixesList: readonly string[],
+  credentialsList: readonly string[],
 ): { nameIndex: number; companyIndex: number } {
   const medHeight = medianHeight(lines)
   const domainRoots = extractDomainKeywords(fields.email, fields.website)
@@ -784,17 +795,26 @@ function resolveNameAndCompany(
     if (isLikelyAddressOrId(text) || isLikelyTagline(text)) continue
 
     const words = tokens(text)
-    if (words.length > 7) continue
+    if (words.length > 8) continue
 
-    const hasHonorific = words.some((w) => HONORIFICS.has(normalizeToken(w)))
+    const titleExtraction = extractTitlesFromLine(text, prefixesList, credentialsList)
+    const hasHonorific =
+      titleExtraction.prefixes.length > 0 ||
+      words.some((w) => HONORIFICS.has(normalizeToken(w)))
+    const hasCredentials = titleExtraction.credentials.length > 0
     const hasLegal = containsToken(text, COMPANY_LEGAL_TOKENS)
     const hasIndustry = containsToken(text, COMPANY_INDUSTRY_TOKENS)
     const hasAmpersand = /\s&\s/.test(text)
     const hasDigits = /\d/.test(text)
     const isAllCaps = looksLikeAllCapsLine(text)
     const domainHit = matchesDomainHint(text, domainRoots)
-    const emailNameHit = matchesEmailLocalPart(text, fields.email)
-    const nameShaped = looksLikeNameShape(text)
+    const emailNameHit = matchesEmailLocalPart(
+      text,
+      fields.email,
+      prefixesList,
+      credentialsList,
+    )
+    const nameShaped = looksLikeNameShape(text, prefixesList, credentialsList)
     const isDesigOnly = matchDesignationInLine(text, designationsList)?.coversLine === true
 
     if (isDesigOnly) continue
@@ -808,23 +828,24 @@ function resolveNameAndCompany(
     if (!hasLegal && !hasAmpersand && !hasDigits && nameShaped) {
       personScore = 16
       if (hasHonorific) personScore += 32
+      if (hasCredentials) personScore += 28
       if (emailNameHit) personScore += 45
       if (words.length === 2 || words.length === 3) personScore += 6
       if (/[a-z]/.test(text)) personScore += 4
       if (isLargeFont) personScore += 12
       if (isLargestGroup) personScore += 6
       if (i < lines.length / 2) personScore += 4
-      if (
-        designationIndex !== -1 &&
-        Math.abs(i - designationIndex) <= 2
-      ) {
-        // Person names usually sit immediately above or below their designation.
+      if (designationIndex !== -1 && Math.abs(i - designationIndex) <= 2) {
         personScore += i < designationIndex ? 22 : 14
+      }
+      if (credentialsIndex !== -1 && i === credentialsIndex - 1) {
+        // Standalone degree line ("MBBS, MD") usually sits right beneath the person's name.
+        personScore += 24
       }
     }
 
     let companyScore = -100
-    if (!hasHonorific && !emailNameHit) {
+    if (!hasHonorific && !hasCredentials && !emailNameHit) {
       if (hasLegal || domainHit || hasIndustry || hasAmpersand || isAllCaps || isLargeFont || words.length <= 4) {
         companyScore = 4
         if (hasLegal) companyScore += 45
@@ -835,11 +856,9 @@ function resolveNameAndCompany(
         if (hasDigits) companyScore += 10
         if (isLargeFont) companyScore += 12
         if (isLargestGroup) companyScore += 6
-        // Slight preference for companies not matching a plain 2-word Title-Case person name
         if (nameShaped && !hasLegal && !hasIndustry && !domainHit && !isAllCaps) {
           companyScore -= 2
         }
-        // Companies often appear near top or bottom (above address).
         if (i === 0 || i >= lines.length - 3) companyScore += 3
       }
     }
@@ -903,9 +922,14 @@ export function parseContactText(
   const fields = emptyContactFields()
   const lines: WorkLine[] = splitRawLines(rawText, layoutLines)
   const designationsList = getAllDesignations()
+  const prefixesList = getAllPrefixes()
+  const credentialsList = getAllCredentials()
   let primaryWasPreferred = false
   let matchedDesignation: string | null = null
+  let matchedPrefix: string | null = null
+  let matchedCredentials: string | null = null
   let designationLineIndex = -1
+  let credentialsLineIndex = -1
 
   const assign = (
     key: ContactTextField,
@@ -1144,27 +1168,69 @@ export function parseContactText(
     }
   }
 
-  // 7. Jointly resolve Person Name & Company using typography, email clues, and designation proximity.
+  // 6b. Cross-check standalone qualification/degree lines (e.g. "MBBS, MD", "PhD, MSc").
+  if (fields.credentials === '') {
+    for (let i = 0; i < lines.length; i += 1) {
+      const line = lines[i]
+      if (line.consumed) continue
+
+      const text = collapse(line.text)
+      if (text === '' || isLikelyAddressOrId(text)) continue
+      if (containsToken(text, COMPANY_LEGAL_TOKENS)) continue
+
+      const creds = matchStandaloneCredentialsLine(text, credentialsList)
+      if (creds === null || creds.length === 0) continue
+
+      const joinedCreds = creds.join(', ')
+      assign('credentials', joinedCreds)
+      matchedCredentials = joinedCreds
+      credentialsLineIndex = i
+      line.consumed = true
+      break
+    }
+  }
+
+  // 7. Jointly resolve Person Name (with prefix + inline credentials) & Company.
   if (fields.fullName === '' || fields.company === '') {
     const { nameIndex, companyIndex } = resolveNameAndCompany(
       lines,
       fields,
       designationLineIndex,
+      credentialsLineIndex,
       designationsList,
+      prefixesList,
+      credentialsList,
     )
 
     if (fields.fullName === '' && nameIndex !== -1) {
-      const cleaned = stripCredentials(collapse(lines[nameIndex].text))
-      const parts = tokens(cleaned).filter(
-        (part) => !HONORIFICS.has(normalizeToken(part)),
+      const extracted = extractTitlesFromLine(
+        collapse(lines[nameIndex].text),
+        prefixesList,
+        credentialsList,
       )
 
-      assign('fullName', parts.join(' '))
+      if (extracted.prefixes.length > 0 && fields.prefix === '') {
+        const prefixJoined = extracted.prefixes.join(' ')
+        assign('prefix', prefixJoined, false)
+        matchedPrefix = prefixJoined
+      }
+
+      if (extracted.credentials.length > 0) {
+        const existingCreds = fields.credentials
+          ? fields.credentials.split(',').map((s) => s.trim()).filter(Boolean)
+          : []
+        const mergedCreds = [...new Set([...existingCreds, ...extracted.credentials])].join(', ')
+        fields.credentials = mergedCreds
+        matchedCredentials = mergedCreds
+      }
+
+      const cleanParts = tokens(extracted.cleanName)
+      assign('fullName', cleanParts.join(' '))
       lines[nameIndex].consumed = true
 
-      if (parts.length >= 2) {
-        fields.firstName = parts[0].replace(/\.$/, '')
-        fields.lastName = parts[parts.length - 1].replace(/\.$/, '')
+      if (cleanParts.length >= 2) {
+        fields.firstName = cleanParts[0].replace(/\.$/, '')
+        fields.lastName = cleanParts[cleanParts.length - 1].replace(/\.$/, '')
       }
     }
 
@@ -1174,8 +1240,33 @@ export function parseContactText(
     }
   }
 
+  // Also strip prefixes/credentials if `fullName` was provided via a `Name:` label.
+  if (fields.fullName !== '') {
+    const labelExtracted = extractTitlesFromLine(
+      fields.fullName,
+      prefixesList,
+      credentialsList,
+    )
+    if (
+      (labelExtracted.prefixes.length > 0 || labelExtracted.credentials.length > 0) &&
+      labelExtracted.cleanName !== ''
+    ) {
+      if (labelExtracted.prefixes.length > 0 && fields.prefix === '') {
+        const prefixJoined = labelExtracted.prefixes.join(' ')
+        fields.prefix = prefixJoined
+        matchedPrefix = prefixJoined
+      }
+      if (labelExtracted.credentials.length > 0 && fields.credentials === '') {
+        const credsJoined = labelExtracted.credentials.join(', ')
+        fields.credentials = credsJoined
+        matchedCredentials = credsJoined
+      }
+      fields.fullName = labelExtracted.cleanName
+    }
+  }
+
   if (fields.firstName === '' || fields.lastName === '') {
-    const derived = splitFullName(fields.fullName)
+    const derived = splitFullName(fields.fullName, prefixesList, credentialsList)
 
     if (fields.firstName === '') fields.firstName = derived.firstName
     if (fields.lastName === '') fields.lastName = derived.lastName
@@ -1363,6 +1454,8 @@ export function parseContactText(
     fields,
     diagnostics: buildDiagnostics(fields),
     matchedDesignation,
+    matchedPrefix,
+    matchedCredentials,
   }
 }
 
